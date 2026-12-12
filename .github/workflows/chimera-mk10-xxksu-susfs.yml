@@ -26,6 +26,14 @@
 #     the same build the kernel reports). v3.4.0 moved the driver to UAPI v6;
 #     v3.3.0 and earlier are v5, v3.1.0/v3.0.0 are v4.
 #
+# PATH DISCIPLINE
+#   Shared directories (LOG_DIR, ARTIFACT_DIR, KSU_DIR, MANAGER_DIR,
+#   ANYKERNEL_DIR) are absolute, so they survive `working-directory: kernel`
+#   and any `cd`. KERNEL_DIR stays relative because actions/checkout needs it as
+#   `path`; where a `cd` intervenes it is expanded through KERNEL_ABS. Paths
+#   inside the kernel tree stay kernel-relative under an explicit
+#   working-directory.
+#
 # FAIL-CLOSED CONTRACT
 #   Nothing here asserts that the result boots or that root works. Every
 #   requirement is a hard gate; the UAPI guard refuses to publish unless the
@@ -157,13 +165,13 @@ env:
   KERNEL_REPO: "gavdoc38/android_kernel_samsung_exynos9810"
   KSU_REPO: "gavdoc38/KernelSU"
   KERNEL_DIR: "kernel"
-  KSU_DIR: "kernel/KernelSU"
-  MANAGER_DIR: "manager_src"
-  ANYKERNEL_DIR: "anykernel3"
+  KSU_DIR: ${{ github.workspace }}/kernel/KernelSU
+  MANAGER_DIR: ${{ github.workspace }}/manager_src
+  ANYKERNEL_DIR: ${{ github.workspace }}/anykernel3
   ANYKERNEL_REPO: "https://github.com/osm0sis/AnyKernel3.git"
-  LOG_DIR: "logs"
-  ARTIFACT_DIR: "artifacts"
-  TC_DIR: "/opt/toolchain"
+  LOG_DIR: ${{ github.workspace }}/logs
+  ARTIFACT_DIR: ${{ github.workspace }}/artifacts
+  TC_DIR: /opt/toolchain
   KERNEL_VERSION: "4.9.337"
   FRAGMENT: "/tmp/exynos9810.fragment"
 
@@ -449,10 +457,14 @@ jobs:
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
+          mkdir -p "$LOG_DIR"
           git submodule sync --recursive
           if ! git submodule update --init --recursive --depth 1 2>&1 | tee "$LOG_DIR/submodules.log"; then
-            echo "::warning::shallow submodule fetch failed; retrying at full depth"
-            git submodule update --init --recursive 2>&1 | tee -a "$LOG_DIR/submodules.log"
+            STATUS="${PIPESTATUS[0]}"
+            if [[ "$STATUS" -ne 0 ]]; then
+              echo "::warning::shallow submodule fetch failed with status $STATUS; retrying at full depth"
+              git submodule update --init --recursive 2>&1 | tee -a "$LOG_DIR/submodules.log"
+            fi
           fi
           for sm in KernelSU fgetpriority; do
             if [[ ! -e "$sm" ]]; then
@@ -535,6 +547,8 @@ jobs:
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
+          # KSU_DIR is absolute, so this is kernel/KernelSU/kernel/Kconfig from
+          # anywhere. No extra kernel/ prefix.
           KC="$KSU_DIR/kernel/Kconfig"
           [[ -f "$KC" ]] || { echo "::error::$KC missing"; exit 1; }
           for s in KSU_HACK_ARM64_BRANCH_LINK KSU_TAMPER_SYSCALL_TABLE KSU_LSM_SECURITY_HOOKS; do
@@ -800,6 +814,7 @@ jobs:
           set -Eeuo pipefail
           [[ "$IN_MANAGER_REF" =~ ^[0-9a-f]{40}$ ]] || {
             echo "::error::manager_ref must be a full 40-hex SHA when building from source, got '$IN_MANAGER_REF'"; exit 1; }
+          rm -rf "$MANAGER_DIR"
           git clone --no-checkout "https://github.com/${KSU_REPO}.git" "$MANAGER_DIR" 2>&1 | tee "$LOG_DIR/manager-clone.log"
           git -C "$MANAGER_DIR" checkout --detach "$IN_MANAGER_REF" 2>&1 | tee -a "$LOG_DIR/manager-clone.log"
           [[ "$(git -C "$MANAGER_DIR" rev-parse HEAD)" == "$IN_MANAGER_REF" ]] || {
@@ -946,6 +961,7 @@ jobs:
       - name: Phase 14a — prepare AnyKernel3
         run: |
           set -Eeuo pipefail
+          KERNEL_ABS="$GITHUB_WORKSPACE/$KERNEL_DIR"
           rm -rf "$ANYKERNEL_DIR"
           git clone --depth=1 "$ANYKERNEL_REPO" "$ANYKERNEL_DIR" 2>&1 | tee "$LOG_DIR/anykernel-clone.log"
           rm -rf "$ANYKERNEL_DIR/.git" "$ANYKERNEL_DIR/modules" "$ANYKERNEL_DIR/patch" "$ANYKERNEL_DIR/ramdisk"
@@ -953,13 +969,13 @@ jobs:
                    META-INF/com/google/android/updater-script; do
             [[ -f "$ANYKERNEL_DIR/$f" ]] || { echo "::error::AnyKernel3 is missing $f"; exit 1; }
           done
-          cp "$KERNEL_DIR/arch/arm64/boot/Image.gz" "$ANYKERNEL_DIR/Image.gz"
+          cp "$KERNEL_ABS/arch/arm64/boot/Image.gz" "$ANYKERNEL_DIR/Image.gz"
 
       - name: Phase 14b — locate the DTB
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
-          DST="$GITHUB_WORKSPACE/$ANYKERNEL_DIR/dtb"
+          DST="$ANYKERNEL_DIR/dtb"
           EXACT="$PWD/arch/arm64/boot/dts/exynos/exynos9810-${DEVICE}.dtb"
           if [[ -f "$EXACT" ]]; then
             cp "$EXACT" "$DST"; NOTE="exact $(basename "$EXACT")"
@@ -982,7 +998,6 @@ jobs:
         run: |
           set -Eeuo pipefail
           AK="$ANYKERNEL_DIR/anykernel.sh"
-          BRAND_SED="${IN_BRAND//&/\\&}"
           sed -i \
             -e "s|^kernel\.string=.*|kernel.string=Exynos9810 xxksu+SUSFS (Linux ${KERNEL_VERSION}) [${TOOLCHAIN_LABEL}]|" \
             -e "s|^device\.name1=.*|device.name1=${DEVICE}|" \
@@ -1007,7 +1022,7 @@ jobs:
           set -Eeuo pipefail
           ZIP="${BUILD_TAG}.zip"
           rm -f "$ARTIFACT_DIR/$ZIP"
-          ( cd "$ANYKERNEL_DIR" && zip -r9 "$GITHUB_WORKSPACE/$ARTIFACT_DIR/$ZIP" . )
+          ( cd "$ANYKERNEL_DIR" && zip -r9 "$ARTIFACT_DIR/$ZIP" . )
           [[ -s "$ARTIFACT_DIR/$ZIP" ]] || { echo "::error::ZIP not created or empty"; exit 1; }
           LISTING="$(unzip -l "$ARTIFACT_DIR/$ZIP")"
           for entry in anykernel.sh Image.gz dtb \
