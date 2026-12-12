@@ -22,7 +22,8 @@
 #      can run; default manager_source is download-release because a
 #      debug-signed build cannot match the kernel's expected certificate.
 #   8. AnyKernel3 checked out by exact commit (input, or HEAD resolved+recorded).
-#   9. DTB: no concatenation; ambiguity fails and lists candidates (dtb_name).
+#   9. No standalone dtb is shipped; the stock DTB in the boot image is kept
+#      (a single board DTB replaced the stock multi-board DTB and bootlooped).
 #  10. rustup is downloaded to a file before running; cross uses --locked
 #      --version.
 #  11. device.name2..5 cleared so the ZIP only matches the chosen device.
@@ -34,7 +35,7 @@
 #     (enforce_manager_signature=false bypasses the gate with a warning)
 #   * cross 0.2.5 is the version the xxKSU justfile expects
 #   * the default manager_apk_url is derived from the v3.5.0 tag and asset name
-#   * DTB selection for Samsung multi-board DTBs (use dtb_name if ambiguous)
+#   * kernel-only swap (stock DTB kept) on all three devices
 #   * third-party actions are pinned by tag, not commit SHA
 # ============================================================================
 
@@ -124,11 +125,6 @@ on:
         type: string
         default: "41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1"
 
-      dtb_name:
-        description: "Exact DTB file name if more than one DTB matches the device (optional)"
-        required: false
-        type: string
-
       brand:
         description: "LOCALVERSION suffix, must start with '-'"
         required: true
@@ -200,7 +196,6 @@ env:
   IN_MANAGER_UAPI: ${{ inputs.manager_uapi_version }}
   IN_ENFORCE_SIG: ${{ inputs.enforce_manager_signature }}
   IN_ANYKERNEL_REF: ${{ inputs.anykernel_ref }}
-  IN_DTB_NAME: ${{ inputs.dtb_name }}
   IN_BRAND: ${{ inputs.brand }}
   IN_BUILD_USER: ${{ inputs.build_user }}
   IN_BUILD_HOST: ${{ inputs.build_host }}
@@ -269,9 +264,6 @@ jobs:
 
           if [[ -n "$IN_ANYKERNEL_REF" ]]; then
             [[ "$IN_ANYKERNEL_REF" =~ ^[0-9a-f]{40}$ ]] || bad "anykernel_ref must be a 40-hex SHA or empty, got '$IN_ANYKERNEL_REF'"
-          fi
-          if [[ -n "$IN_DTB_NAME" ]]; then
-            [[ "$IN_DTB_NAME" =~ ^[A-Za-z0-9._-]+\.dtb$ ]] || bad "dtb_name must be a plain *.dtb file name, got '$IN_DTB_NAME'"
           fi
 
           [[ "$FAIL" -eq 0 ]] || { echo "Phase 1 failed; see the errors above."; exit 1; }
@@ -1049,129 +1041,115 @@ jobs:
             *) echo "::error::unhandled UAPI version $KERNEL_UAPI_VERSION"; exit 1 ;;
           esac
 
-      # -- PHASE 14 - AnyKernel3 ---------------------------------------------
-      - name: Phase 14a - prepare AnyKernel3 at an exact commit
+      # -- PHASE 14 - AnyKernel3 (kernel swap only, stock DTB untouched) ------
+      - name: Phase 14a - stage AnyKernel3 at an exact commit
         run: |
           set -Eeuo pipefail
-          rm -rf "$ANYKERNEL_DIR"
+          AKSRC="$RUNNER_TEMP/ak3-src"
+          STAGE="$RUNNER_TEMP/ak3-stage"
+          rm -rf "$AKSRC" "$STAGE" "$ANYKERNEL_DIR"
+          mkdir -p "$STAGE"
           REF="$IN_ANYKERNEL_REF"
           if [[ -z "$REF" ]]; then
             REF="$(git ls-remote "$ANYKERNEL_REPO" HEAD | cut -f1)"
-            echo "::warning::anykernel_ref not provided; using current HEAD $REF (recorded, but not a deliberate pin)"
+            echo "::warning::anykernel_ref not provided; using current HEAD $REF"
           fi
           [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve a 40-hex AnyKernel3 commit (got '$REF')"; exit 1; }
-          git init -q "$ANYKERNEL_DIR"
-          git -C "$ANYKERNEL_DIR" remote add origin "$ANYKERNEL_REPO"
-          git -C "$ANYKERNEL_DIR" fetch -q --depth=1 origin "$REF" 2>&1 | tee "$LOG_DIR/anykernel-clone.log"
-          git -C "$ANYKERNEL_DIR" checkout -q --detach FETCH_HEAD
-          [[ "$(git -C "$ANYKERNEL_DIR" rev-parse HEAD)" == "$REF" ]] || { echo "::error::AnyKernel3 checkout does not match $REF"; exit 1; }
-          echo "ANYKERNEL_COMMIT=$REF" >> "$GITHUB_ENV"
-          rm -rf "$ANYKERNEL_DIR/.git" "$ANYKERNEL_DIR/modules" "$ANYKERNEL_DIR/patch" "$ANYKERNEL_DIR/ramdisk"
-          for f in anykernel.sh tools/ak3-core.sh META-INF/com/google/android/update-binary \
-                   META-INF/com/google/android/updater-script; do
-            [[ -f "$ANYKERNEL_DIR/$f" ]] || { echo "::error::AnyKernel3 is missing $f"; exit 1; }
+          git init -q "$AKSRC"
+          git -C "$AKSRC" remote add origin "$ANYKERNEL_REPO"
+          git -C "$AKSRC" fetch -q --depth=1 origin "$REF" 2>&1 | tee "$LOG_DIR/anykernel-clone.log"
+          git -C "$AKSRC" checkout -q --detach FETCH_HEAD
+          [[ "$(git -C "$AKSRC" rev-parse HEAD)" == "$REF" ]] || { echo "::error::AnyKernel3 checkout does not match $REF"; exit 1; }
+          echo "AnyKernel3 @ $REF" | tee "$LOG_DIR/anykernel3-commit.txt"
+          for f in META-INF tools modules patch ramdisk LICENSE; do
+            [[ -e "$AKSRC/$f" ]] || { echo "::error::AnyKernel3 upstream lacks '$f'"; exit 1; }
+            cp -a "$AKSRC/$f" "$STAGE/"
           done
-          cp "$KERNEL_ABS/arch/arm64/boot/Image.gz" "$ANYKERNEL_DIR/Image.gz"
-          [[ -s "$ANYKERNEL_DIR/Image.gz" ]] || { echo "::error::Image.gz not staged"; exit 1; }
+          [[ -f "$STAGE/tools/ak3-core.sh" ]] || { echo "::error::tools/ak3-core.sh missing"; exit 1; }
+          [[ -f "$STAGE/META-INF/com/google/android/update-binary" ]] || { echo "::error::update-binary missing"; exit 1; }
+          IMG="$KERNEL_ABS/arch/arm64/boot/Image.gz"
+          [[ -s "$IMG" ]] || { echo "::error::$IMG missing"; exit 1; }
+          cp "$IMG" "$STAGE/Image.gz"
+          {
+            echo "ANYKERNEL_COMMIT=$REF"
+            echo "AK3_STAGE=$STAGE"
+            echo "DTB_NOTE=stock DTB kept (no dtb file shipped)"
+          } >> "$GITHUB_ENV"
 
-      - name: Phase 14b - locate the DTB (no concatenation)
-        working-directory: ${{ env.KERNEL_DIR }}
+      - name: Phase 14b - write the installer (kernel swap only)
         run: |
           set -Eeuo pipefail
-          DST="$ANYKERNEL_DIR/dtb"
-          EXACT="arch/arm64/boot/dts/exynos/exynos9810-${DEVICE}.dtb"
-          if [[ -n "$IN_DTB_NAME" ]]; then
-            mapfile -t M < <(find arch/arm64/boot/dts -type f -name "$IN_DTB_NAME" | sort)
-            [[ "${#M[@]}" -eq 1 ]] || { echo "::error::dtb_name '$IN_DTB_NAME' matched ${#M[@]} files"; printf '%s\n' "${M[@]}"; exit 1; }
-            SRC="${M[0]}"; NOTE="input $IN_DTB_NAME"
-          elif [[ -f "$EXACT" ]]; then
-            SRC="$EXACT"; NOTE="exact $(basename "$EXACT")"
-          else
-            mapfile -t M < <(find arch/arm64/boot/dts -type f -iname "*${DEVICE}*.dtb" | sort)
-            [[ "${#M[@]}" -gt 0 ]] || { echo "::error::no DTB matches *${DEVICE}*.dtb"; exit 1; }
-            if [[ "${#M[@]}" -ne 1 ]]; then
-              echo "::error::${#M[@]} DTBs match ${DEVICE}; refusing to guess or concatenate. Re-run with dtb_name set to one of:"
-              printf '%s\n' "${M[@]}"
-              exit 1
-            fi
-            SRC="${M[0]}"; NOTE="single $(basename "${M[0]}")"
-          fi
-          cp "$SRC" "$DST"
-          [[ -s "$DST" ]] || { echo "::error::dtb payload is empty"; exit 1; }
-          [[ "$(od -An -tx1 -N4 "$DST" | tr -d ' \n')" == "d00dfeed" ]] || { echo "::error::$SRC is not a flattened device tree (magic mismatch)"; exit 1; }
-          echo "DTB_NOTE=$NOTE" >> "$GITHUB_ENV"
-          echo "dtb: $NOTE ($SRC)"
-
-      - name: Phase 14c - write a clean kernel-only installer
-        run: |
-          set -Eeuo pipefail
-          AK="$ANYKERNEL_DIR/anykernel.sh"
-          cat > "$AK" <<EOF
-          ### AnyKernel3 Ramdisk Mod Script
+          AK="$AK3_STAGE/anykernel.sh"
+          case "$DEVICE" in
+            star2lte) MODEL_LABEL="Galaxy S9+"; MODELS="star2lte star2ltexx SM-G965F SM-G965F/DS SM-G965N" ;;
+            starlte)  MODEL_LABEL="Galaxy S9";  MODELS="starlte starltexx SM-G960F SM-G960F/DS SM-G960N" ;;
+            crownlte) MODEL_LABEL="Galaxy Note9"; MODELS="crownlte crownltexx SM-N960F SM-N960F/DS SM-N960N" ;;
+            *) echo "::error::no model map for device '$DEVICE'"; exit 1 ;;
+          esac
+          set -- $MODELS
+          NAME1="${1:-}"; NAME2="${2:-}"; NAME3="${3:-}"; NAME4="${4:-}"; NAME5="${5:-}"
+          [[ -n "$NAME1" ]] || { echo "::error::empty device.name1"; exit 1; }
+          cat > "$AK" <<AK3SH
+          ### AnyKernel3 script - Exynos 9810 xxksu+SUSFS (${DEVICE})
           properties() { '
-          kernel.string=Exynos9810 xxksu+SUSFS (Linux ${KERNEL_VERSION}) [${TOOLCHAIN_LABEL}]
+          kernel.string=Exynos9810 xxksu+SUSFS ${KERNEL_RELEASE:-${KERNEL_VERSION}} for ${DEVICE} (${MODEL_LABEL}) [${TOOLCHAIN_LABEL}]
           do.devicecheck=1
           do.modules=0
-          do.systemless=0
+          do.systemless=1
           do.cleanup=1
-          do.cleanup=1
-          device.name1=${DEVICE}
-          device.name2=
-          device.name3=
-          device.name4=
-          device.name5=
+          do.cleanuponabort=0
+          device.name1=${NAME1}
+          device.name2=${NAME2}
+          device.name3=${NAME3}
+          device.name4=${NAME4}
+          device.name5=${NAME5}
           supported.versions=
           supported.patchlevels=
-          '; }
-
-          attributes() {
-          set_perm_recursive 0 0 755 644 \$RAMDISK/*;
-          set_perm_recursive 0 0 750 750 \$RAMDISK/init* \$RAMDISK/sbin;
-          }
-
+          supported.vendorpatchlevels=
+          '; } # end properties
+          ### AnyKernel install
           BLOCK=boot;
           IS_SLOT_DEVICE=0;
           RAMDISK_COMPRESSION=auto;
-          PATCH_LEVEL=0;
-
+          PATCH_VBMETA_FLAG=auto;
+          # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
           . tools/ak3-core.sh;
-
+          # boot install: kernel swap only, ramdisk and DTB are repacked untouched
           dump_boot;
           write_boot;
-          EOF
-          sed -i 's/^          //' "$AK"
-
-          grep -qx "do.devicecheck=1" "$AK" || { echo "::error::do.devicecheck not set"; exit 1; }
-          grep -qx "device.name1=${DEVICE}" "$AK" || { echo "::error::device.name1 not set"; exit 1; }
-          for n in 2 3 4 5; do
-            grep -qx "device.name${n}=" "$AK" || { echo "::error::device.name${n} not cleared"; exit 1; }
-          done
-          grep -qx 'BLOCK=boot;' "$AK" || { echo "::error::BLOCK is not boot"; exit 1; }
-          grep -qx 'IS_SLOT_DEVICE=0;' "$AK" || { echo "::error::IS_SLOT_DEVICE is not 0"; exit 1; }
-          grep -q 'dump_boot;' "$AK" || { echo "::error::dump_boot missing"; exit 1; }
-          grep -q 'write_boot;' "$AK" || { echo "::error::write_boot missing"; exit 1; }
-          if grep -qiE 'tuna|append_file|\$PATCH|patch/' "$AK"; then
-            echo "::error::installer still contains patch/tuna operations"; exit 1
-          fi
-          echo "::warning::BLOCK=boot lets AnyKernel3 resolve the boot partition; verify on each device"
-          sed -n 1,80p "$AK" | tee "$LOG_DIR/anykernel-identity.txt"
+          AK3SH
+          sh -n "$AK" || { echo "::error::generated anykernel.sh has a syntax error"; exit 1; }
+          grep -qx "device.name1=${NAME1}" "$AK" || { echo "::error::device.name1 not set"; exit 1; }
+          grep -qx 'BLOCK=boot;' "$AK" || { echo "::error::BLOCK not set"; exit 1; }
+          grep -qx 'IS_SLOT_DEVICE=0;' "$AK" || { echo "::error::IS_SLOT_DEVICE not set"; exit 1; }
+          grep -q 'dump_boot;' "$AK" && grep -q 'write_boot;' "$AK" || { echo "::error::dump/write_boot missing"; exit 1; }
+          if grep -qiE 'tuna|append_file|\$PATCH' "$AK"; then echo "::error::installer contains example patch operations"; exit 1; fi
+          if [[ -e "$AK3_STAGE/dtb" ]]; then echo "::error::a dtb file is staged; a standalone dtb replaces the stock one and can bootloop"; exit 1; fi
+          echo "::warning::BLOCK=boot is resolved by AnyKernel3 on-device; verify in recovery"
+          cp "$AK" "$LOG_DIR/anykernel.sh"
+          cat "$AK"
 
       # -- PHASE 15 - package ------------------------------------------------
-      - name: Phase 15a - build the flashable ZIP
+      - name: Phase 15a - build and verify the flashable ZIP
         run: |
           set -Eeuo pipefail
-          ZIP="${BUILD_TAG}.zip"
+          ZIP="${BUILD_TAG}-AnyKernel3.zip"
           rm -f "$ARTIFACT_DIR/$ZIP"
-          ( cd "$ANYKERNEL_DIR" && zip -r9 "$ARTIFACT_DIR/$ZIP" . )
-          [[ -s "$ARTIFACT_DIR/$ZIP" ]] || { echo "::error::ZIP not created or empty"; exit 1; }
-          LISTING="$(unzip -l "$ARTIFACT_DIR/$ZIP")"
-          for entry in anykernel.sh Image.gz dtb \
-                       META-INF/com/google/android/update-binary \
-                       META-INF/com/google/android/updater-script; do
-            grep -qF " ${entry}" <<<"$LISTING" || { echo "::error::ZIP is missing $entry"; exit 1; }
+          ( cd "$AK3_STAGE" && zip -r9 -X "$ARTIFACT_DIR/$ZIP" . )
+          unzip -tq "$ARTIFACT_DIR/$ZIP"
+          LIST="$(unzip -Z1 "$ARTIFACT_DIR/$ZIP")"
+          for m in anykernel.sh Image.gz META-INF/com/google/android/update-binary \
+                   META-INF/com/google/android/updater-script tools/ak3-core.sh; do
+            printf '%s\n' "$LIST" | grep -qxF "$m" || { echo "::error::ZIP lacks $m"; exit 1; }
           done
+          unzip -p "$ARTIFACT_DIR/$ZIP" Image.gz | cmp - "$KERNEL_ABS/arch/arm64/boot/Image.gz" \
+            || { echo "::error::packed Image.gz differs from the build output"; exit 1; }
+          if printf '%s\n' "$LIST" | grep -qE '(^|/)dtb$|Image\.gz-dtb|(^|/)Image$'; then
+            echo "::error::stray dtb/Image in ZIP"; exit 1
+          fi
           echo "KERNEL_ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
           echo "packaged $ZIP ($(stat -c%s "$ARTIFACT_DIR/$ZIP") bytes)"
+          unzip -l "$ARTIFACT_DIR/$ZIP"
 
       - name: Phase 15b - manifest and checksums
         run: |
