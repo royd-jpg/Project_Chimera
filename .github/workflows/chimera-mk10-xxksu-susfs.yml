@@ -60,11 +60,6 @@ on:
         options:
           - clang-20
           - aosp-clang-r596125
-          - neutron19
-          - neutron20
-          - neutron21
-          - neutron22
-          - neutron23
           - custom
         default: clang-20
 
@@ -97,7 +92,6 @@ on:
         type: choice
         options:
           - download-release
-          - build-from-source
         default: download-release
 
       manager_ref:
@@ -125,9 +119,10 @@ on:
         default: true
 
       anykernel_ref:
-        description: "AnyKernel3 40-hex commit. Empty = resolve current HEAD and record it (not pinned)."
+        description: "AnyKernel3 40-hex commit. Default is a verified upstream commit."
         required: false
         type: string
+        default: "41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1"
 
       dtb_name:
         description: "Exact DTB file name if more than one DTB matches the device (optional)"
@@ -216,7 +211,7 @@ env:
   # Linux 4.9 predates LLVM=1, so every tool is named explicitly.
   MK_TOOLS: "CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip"
   MK_CROSS: "CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-"
-  KCFLAGS_EXTRA: "-fcommon -fno-strict-aliasing -fuse-ld=lld -Wno-error -Wno-unknown-warning-option -Wno-unused-command-line-argument"
+  KCFLAGS_EXTRA: "-fcommon -fno-strict-aliasing -Wno-error -Wno-unknown-warning-option -Wno-unused-command-line-argument"
 
 jobs:
   build:
@@ -244,7 +239,7 @@ jobs:
           esac
 
           case "$IN_TOOLCHAIN" in
-            clang-20|aosp-clang-r596125|neutron19|neutron20|neutron21|neutron22|neutron23|custom) : ;;
+            clang-20|aosp-clang-r596125|custom) : ;;
             *) bad "unsupported toolchain '$IN_TOOLCHAIN'" ;;
           esac
 
@@ -258,7 +253,7 @@ jobs:
 
           if [[ "$IN_TOOLCHAIN" == "custom" ]]; then
             [[ -n "$IN_CUSTOM_TC_URL" ]] || bad "custom_toolchain_url is required when toolchain=custom"
-            [[ "$IN_CUSTOM_TC_URL" =~ ^https?:// ]] || bad "custom_toolchain_url must be an absolute URL"
+            [[ "$IN_CUSTOM_TC_URL" =~ ^https:// ]] || bad "custom_toolchain_url must be an absolute URL"
           fi
 
           [[ -n "$IN_MANAGER_REF" ]] || bad "manager_ref must not be empty"
@@ -320,15 +315,16 @@ jobs:
           # gcc/binutils for arm-linux-gnueabi: precaution for CROSS_COMPILE_ARM32 (compat vdso)
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ccache cpio curl file flex git jq \
-            libelf-dev libssl-dev lz4 lzop python3 rsync unzip zip zstd wget \
+            libelf-dev libssl-dev lz4 lzop python3 rsync unzip zip zstd wget dwarves \
             binutils-aarch64-linux-gnu gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
           MISSING=0
           for t in bc bison ccache cpio curl file flex git jq lz4 lzop python3 rsync \
-                   unzip zip zstd wget aarch64-linux-gnu-ld od sha256sum; do
+                   unzip zip zstd wget pahole aarch64-linux-gnu-ld od sha256sum; do
             command -v "$t" >/dev/null || { echo "::error::missing dependency after install: $t"; MISSING=1; }
           done
           [[ "$MISSING" -eq 0 ]] || exit 1
-          echo "PASS: dependencies installed"
+          pahole --version
+          echo "PASS: dependencies installed (pahole $(pahole --version 2>/dev/null | sed -n 1p))"
 
       # -- PHASE 3 - toolchain -----------------------------------------------
       - name: Phase 3a - resolve toolchain source
@@ -342,24 +338,6 @@ jobs:
             aosp-clang-r596125)
               URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/mirror-goog-main-llvm-toolchain-source/clang-r596125.tar.gz"
               FMT="tar.gz" ;;
-            neutron19|neutron20|neutron21|neutron22|neutron23)
-              MAJOR="${IN_TOOLCHAIN#neutron}"
-              echo "resolving latest Neutron release declaring Clang Version: ${MAJOR}."
-              if ! RELEASES="$(curl -fsSL --retry 5 --retry-delay 5 \
-                    'https://api.github.com/repos/Neutron-Toolchains/clang-build-catalogue/releases?per_page=100')"; then
-                echo "::error::GitHub API release listing failed"; exit 1
-              fi
-              TAG="$(printf '%s' "$RELEASES" | jq -r --arg p "Clang Version: ${MAJOR}." '
-                [ .[]
-                  | select(.draft == false)
-                  | select((.body // "") | contains($p))
-                  | select(.tag_name != null and .tag_name != "")
-                ] | sort_by(.published_at) | last | .tag_name // empty')"
-              [[ -n "$TAG" ]] || {
-                echo "::error::no Neutron release body contains 'Clang Version: ${MAJOR}.'"; exit 1; }
-              URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/${TAG}/neutron-clang-${TAG}.tar.zst"
-              FMT="tar.zst"
-              echo "Neutron ${MAJOR} -> tag $TAG" ;;
             custom)
               URL="$IN_CUSTOM_TC_URL"
               FMT="auto" ;;
@@ -669,7 +647,7 @@ jobs:
           set -Eeuo pipefail
           # Symbols outside the KSU Kconfig, so they bypass the filter above.
           # Each is only appended when the main Kconfig actually defines it.
-          core_exists() { grep -qE "^(menu)?config $1\$" init/Kconfig security/Kconfig security/selinux/Kconfig 2>/dev/null; }
+          core_exists() { grep -rqE "^(menu)?config $1\$" --include="Kconfig*" . 2>/dev/null; }
           add() { if core_exists "$1"; then printf '%s\n' "$2" >> "$FRAGMENT"; else echo "not in main Kconfig, skipped: $1"; fi; }
 
           add SECURITY              "CONFIG_SECURITY=y"
@@ -679,8 +657,9 @@ jobs:
           # KSU_HACK_ARM64_BRANCH_LINK depends on ARM64 && KALLSYMS; the base
           # star2lte defconfig does not set KALLSYMS.
           add KALLSYMS              "CONFIG_KALLSYMS=y"
+          add PROC_FS               "CONFIG_PROC_FS=y"
 
-          for s in SECURITY SECURITY_SELINUX LOCALVERSION KALLSYMS; do
+          for s in SECURITY SECURITY_SELINUX LOCALVERSION KALLSYMS PROC_FS; do
             core_exists "$s" || { echo "::error::kernel-core symbol $s is missing from the tree"; exit 1; }
           done
           echo "--- fragment ---"; cat "$FRAGMENT"
@@ -711,6 +690,7 @@ jobs:
           set -Eeuo pipefail
           if [[ "$IN_ENABLE_SCHED_DEBUG" == "true" ]]; then
             {
+              echo "CONFIG_DEBUG_KERNEL=y"
               echo "CONFIG_SCHED_DEBUG=y"
               echo "CONFIG_SCHEDSTATS=y"
               echo "CONFIG_DEBUG_FS=y"
@@ -783,6 +763,8 @@ jobs:
           fi
 
           if [[ "$IN_ENABLE_SCHED_DEBUG" == "true" ]]; then
+            want_on CONFIG_DEBUG_KERNEL
+            want_on CONFIG_PROC_FS
             want_on CONFIG_SCHED_DEBUG
             want_on CONFIG_SCHEDSTATS
             want_on CONFIG_DEBUG_FS
@@ -796,6 +778,20 @@ jobs:
           echo "PASS: final .config satisfies every requirement"
 
       # -- PHASE 11 - build --------------------------------------------------
+      - name: Phase 11-pre - refuse linker-driver flags in ld.lld invocations
+        run: |
+          set -Eeuo pipefail
+          # -fuse-ld=lld is a clang driver option; LD=ld.lld rejects it.
+          FAIL=0
+          for v in KCFLAGS_EXTRA MK_TOOLS MK_CROSS LDFLAGS KBUILD_LDFLAGS KBUILD_LDFLAGS_MODULE; do
+            val="${!v-}"
+            if [[ "$val" == *"-fuse-ld="* ]]; then
+              echo "::error::$v contains -fuse-ld=...; remove it (LD=ld.lld is already set)"; FAIL=1
+            fi
+          done
+          [[ "$FAIL" -eq 0 ]] || exit 1
+          echo "PASS: no -fuse-ld flags in the environment"
+
       - name: Phase 11a - build SELinux headers
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
@@ -815,7 +811,7 @@ jobs:
           set -Eeuo pipefail
           # shellcheck disable=SC2086
           make ARCH=arm64 $MK_TOOLS $MK_CROSS \
-            KCFLAGS="$KCFLAGS_EXTRA" LDFLAGS="-fuse-ld=lld" KBUILD_LDFLAGS="-fuse-ld=lld" \
+            KCFLAGS="$KCFLAGS_EXTRA" \
             LOCALVERSION="$IN_BRAND" -j"$(nproc)" Image.gz dtbs \
             2>&1 | tee "$LOG_DIR/build.log"
 
@@ -944,13 +940,23 @@ jobs:
           curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 300 -o "$OUT" "$IN_MANAGER_APK_URL"
           [[ -s "$OUT" ]] || { echo "::error::manager APK download failed or empty"; exit 1; }
           echo "downloaded $(stat -c%s "$OUT") bytes, sha256 $(sha256sum "$OUT" | cut -d' ' -f1)"
+          # Prove the UAPI from the same xxKSU ref the APK is supposed to match.
+          UAPI_URL="https://raw.githubusercontent.com/${KSU_REPO}/${IN_MANAGER_REF}/uapi/supercall.h"
+          UAPI_TMP="$LOG_DIR/manager-supercall.h"
+          curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 120 -o "$UAPI_TMP" "$UAPI_URL"
+          MV="$(sed -nE 's/.*KERNEL_SU_UAPI_VERSION[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$UAPI_TMP" | sed -n 1p)"
+          [[ -n "$MV" ]] || { echo "::error::could not read KERNEL_SU_UAPI_VERSION from $UAPI_URL"; exit 1; }
+          if [[ -n "$IN_MANAGER_UAPI" && "$MV" != "$IN_MANAGER_UAPI" ]]; then
+            echo "::error::manager_uapi_version=$IN_MANAGER_UAPI but ${IN_MANAGER_REF} declares UAPI v$MV"
+            exit 1
+          fi
           {
             echo "MANAGER_APK_SOURCE_PATH=$OUT"
-            echo "MANAGER_UAPI_VERSION=$IN_MANAGER_UAPI"
-            echo "MANAGER_UAPI_FILE=input:manager_uapi_version"
+            echo "MANAGER_UAPI_VERSION=$MV"
+            echo "MANAGER_UAPI_FILE=$UAPI_URL"
             echo "MANAGER_PROVENANCE=release-asset@${IN_MANAGER_REF}"
           } >> "$GITHUB_ENV"
-          echo "::warning::manager UAPI v$IN_MANAGER_UAPI is taken from the manager_uapi_version input (not provable from the APK)"
+          echo "proved manager UAPI v$MV from $UAPI_URL"
 
       - name: Phase 12e - verify manager identity and signature, then stage it
         run: |
@@ -1071,31 +1077,59 @@ jobs:
           echo "DTB_NOTE=$NOTE" >> "$GITHUB_ENV"
           echo "dtb: $NOTE ($SRC)"
 
-      - name: Phase 14c - patch anykernel.sh
+      - name: Phase 14c - write a clean kernel-only installer
         run: |
           set -Eeuo pipefail
           AK="$ANYKERNEL_DIR/anykernel.sh"
-          sed -i \
-            -e "s|^kernel\.string=.*|kernel.string=Exynos9810 xxksu+SUSFS (Linux ${KERNEL_VERSION}) [${TOOLCHAIN_LABEL}]|" \
-            -e "s|^do\.devicecheck=.*|do.devicecheck=1|" \
-            -e "s|^device\.name1=.*|device.name1=${DEVICE}|" \
-            -e "s|^device\.name2=.*|device.name2=|" \
-            -e "s|^device\.name3=.*|device.name3=|" \
-            -e "s|^device\.name4=.*|device.name4=|" \
-            -e "s|^device\.name5=.*|device.name5=|" \
-            -e "s|^block=.*|block=/dev/block/by-name/boot|" \
-            -e "s|^is_slot_device=.*|is_slot_device=0|" \
-            "$AK"
-          grep -qE "^kernel\.string=Exynos9810" "$AK" || { echo "::error::kernel.string not patched"; exit 1; }
+          cat > "$AK" <<EOF
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=Exynos9810 xxksu+SUSFS (Linux ${KERNEL_VERSION}) [${TOOLCHAIN_LABEL}]
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanup=1
+          device.name1=${DEVICE}
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          '; }
+
+          attributes() {
+          set_perm_recursive 0 0 755 644 \$RAMDISK/*;
+          set_perm_recursive 0 0 750 750 \$RAMDISK/init* \$RAMDISK/sbin;
+          }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_LEVEL=0;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          EOF
+          sed -i 's/^          //' "$AK"
+
           grep -qx "do.devicecheck=1" "$AK" || { echo "::error::do.devicecheck not set"; exit 1; }
-          grep -qx "device.name1=${DEVICE}" "$AK" || { echo "::error::device.name1 not patched"; exit 1; }
+          grep -qx "device.name1=${DEVICE}" "$AK" || { echo "::error::device.name1 not set"; exit 1; }
           for n in 2 3 4 5; do
             grep -qx "device.name${n}=" "$AK" || { echo "::error::device.name${n} not cleared"; exit 1; }
           done
-          grep -qx 'block=/dev/block/by-name/boot' "$AK" || { echo "::error::block not patched"; exit 1; }
-          grep -qx 'is_slot_device=0' "$AK" || { echo "::error::is_slot_device not patched"; exit 1; }
-          echo "::warning::block=/dev/block/by-name/boot is UNVERIFIED for this device"
-          grep -nE '^(kernel\.string|do\.devicecheck|device\.name[0-9]|block|is_slot_device)=' "$AK" | tee "$LOG_DIR/anykernel-identity.txt"
+          grep -qx 'BLOCK=boot;' "$AK" || { echo "::error::BLOCK is not boot"; exit 1; }
+          grep -qx 'IS_SLOT_DEVICE=0;' "$AK" || { echo "::error::IS_SLOT_DEVICE is not 0"; exit 1; }
+          grep -q 'dump_boot;' "$AK" || { echo "::error::dump_boot missing"; exit 1; }
+          grep -q 'write_boot;' "$AK" || { echo "::error::write_boot missing"; exit 1; }
+          if grep -qiE 'tuna|append_file|\$PATCH|patch/' "$AK"; then
+            echo "::error::installer still contains patch/tuna operations"; exit 1
+          fi
+          echo "::warning::BLOCK=boot lets AnyKernel3 resolve the boot partition; verify on each device"
+          sed -n 1,80p "$AK" | tee "$LOG_DIR/anykernel-identity.txt"
 
       # -- PHASE 15 - package ------------------------------------------------
       - name: Phase 15a - build the flashable ZIP
