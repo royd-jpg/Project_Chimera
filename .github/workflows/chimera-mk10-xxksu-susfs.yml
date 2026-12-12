@@ -3,39 +3,38 @@
 # Samsung Exynos 9810 · Linux 4.9.337 · ARM64 · non-GKI · LineageOS 24 / Android 17
 #
 # SOURCE FACTS — verified against the repository before writing this file
-#   * v3.5.0 is an annotated tag: 36ad98e5d1e6ec47a907fe600b33bb59f917dcd7
-#     -> commit f4e79714900ceadda9744800dfd33020b1bcd01f  (base_ref default)
-#   * .gitmodules maps KernelSU -> https://github.com/gavdoc38/KernelSU.git
-#     submodule gitlink at that commit: 47530bdd4a3ae8500bb1f0d4604f8371bffe6a87
-#   * second submodule fgetpriority 03c384d81c602457d7b49b32adc93d7ccafae41f
-#     (built-in fgetpriority, added in v3.5.0) — must be checked out too.
-#   * UAPI version lives in KernelSU/uapi/supercall.h as
+#   * v3.5.0 is an annotated tag 36ad98e5d1e6ec47a907fe600b33bb59f917dcd7
+#     -> commit f4e79714900ceadda9744800dfd33020b1bcd01f   (base_ref default)
+#   * .gitmodules: KernelSU -> https://github.com/gavdoc38/KernelSU.git
+#     gitlink at that commit: 47530bdd4a3ae8500bb1f0d4604f8371bffe6a87
+#     second submodule fgetpriority 03c384d81c602457d7b49b32adc93d7ccafae41f
+#     (built-in fgetpriority, added in v3.5.0) — both are checked out.
+#   * UAPI: KernelSU/uapi/supercall.h
 #         static const __u32 KERNEL_SU_UAPI_VERSION = 6;
-#     with a changelog comment block up to "6: add KSU_IOCTL_LOOKUP_SYMBOLS
-#     and KSU_GET_INFO_FLAG_PREINIT". This is UAPI v6.
-#   * KernelSU/kernel/Kconfig: KSU_HACK_ARM64_BRANCH_LINK default y,
-#     KSU_TAMPER_SYSCALL_TABLE default n and
-#     "depends on !KSU_TAMPER_SYSCALL_TABLE" on BRANCH_LINK.
-#     => BRANCH_LINK is the correct hook method; syscall-table must be off.
-#   * KernelSU/kernel/Kconfig has NO KSU_FEATURE_SULOG symbol. SULOG is a
-#     runtime feature id (KSU_FEATURE_SULOG = 2 in uapi/feature.h). The
-#     fragment filter drops it and records that.
+#     changelog block ends at "6: add KSU_IOCTL_LOOKUP_SYMBOLS and
+#     KSU_GET_INFO_FLAG_PREINIT". This is UAPI v6.
+#   * KernelSU/kernel/Kconfig: KSU_HACK_ARM64_BRANCH_LINK default y and
+#     "depends on !KSU_TAMPER_SYSCALL_TABLE"; TAMPER_SYSCALL_TABLE default n.
+#     => BRANCH_LINK is the hook method; syscall-table must be off.
+#   * KernelSU/kernel/Kconfig has NO KSU_FEATURE_SULOG symbol — SULOG is
+#     runtime feature id 2 (uapi/feature.h). The filter drops it and logs it.
 #   * Manager build (KernelSU/justfile): cross build --target
-#     aarch64-linux-android --release, copy the artifact to
+#     aarch64-linux-android --release, copy to
 #     manager/app/src/main/jniLibs/arm64-v8a/libksud.so, then
 #     cd manager && ./gradlew aDebug. assembleRelease is NOT used.
-#   * v3.5.0 attaches KernelSU_v3.3.1-57_32738-release.apk — xxKSU build
-#     32738, the same build the kernel reports. v3.4.0 moved the driver to
-#     UAPI v6; v3.3.0 and earlier are v5, v3.1.0/v3.0.0 are v4.
+#   * v3.5.0 attaches KernelSU_v3.3.1-57_32738-release.apk (xxKSU build 32738,
+#     the same build the kernel reports). v3.4.0 moved the driver to UAPI v6;
+#     v3.3.0 and earlier are v5, v3.1.0/v3.0.0 are v4.
 #
 # FAIL-CLOSED CONTRACT
 #   Nothing here asserts that the result boots or that root works. Every
-#   requirement in the brief is a hard gate; the UAPI guard refuses to publish
-#   unless the kernel and manager versions are proven equal from source.
+#   requirement is a hard gate; the UAPI guard refuses to publish unless the
+#   kernel and manager versions are proven equal from source.
 #
-# UNVERIFIED — REQUIRES CONFIRMATION (see end of file for the full list)
-#   * fs/Makefile line, defconfig filenames, DTB glob and boot block path were
-#     NOT re-read at f4e7971 in this pass; the workflow checks them and fails.
+# UNVERIFIED — REQUIRES CONFIRMATION (full list at end of file)
+#   * fs/Makefile SUSFS line, the three defconfig filenames, the DTB glob and
+#     the boot block path were not re-read at f4e7971 in this pass; the
+#     workflow checks them and fails.
 # ============================================================================
 
 name: Exynos9810 AnyKernel Build (xxksu + SUSFS)
@@ -166,7 +165,7 @@ env:
   ARTIFACT_DIR: "artifacts"
   TC_DIR: "/opt/toolchain"
   KERNEL_VERSION: "4.9.337"
-  RELEASE_TAG_DEFAULT: "v3.5.0"
+  FRAGMENT: "/tmp/exynos9810.fragment"
 
   IN_DEFCONFIG: ${{ inputs.defconfig }}
   IN_TOOLCHAIN: ${{ inputs.toolchain }}
@@ -184,18 +183,24 @@ env:
   IN_BUILD_DATE: ${{ inputs.build_date }}
   IN_DO_RELEASE: ${{ inputs.do_release }}
 
+  # Compiler selection. Linux 4.9 predates LLVM=1, so every tool is named
+  # explicitly; LLVM=1 is passed too but is inert on this tree.
+  MK_TOOLS: "CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip"
+  MK_CROSS: "CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-"
+  KCFLAGS_EXTRA: "-fuse-ld=lld -Wno-error -Wno-unknown-warning-option -Wno-unused-command-line-argument"
+
 jobs:
   build:
     name: Build — ${{ inputs.defconfig }} / ${{ inputs.toolchain }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 210
     defaults:
       run:
         shell: bash
 
     steps:
 
-      # ── PHASE 1 — validate inputs ─────────────────────────────────────────
+      # ── PHASE 1 — validate ────────────────────────────────────────────────
       - name: Phase 1 — validate workflow inputs
         run: |
           set -Eeuo pipefail
@@ -214,21 +219,29 @@ jobs:
             *) bad "unsupported toolchain '$IN_TOOLCHAIN'" ;;
           esac
 
-          [[ "${IN_BRAND:0:1}" == "-" ]] || bad "brand must start with '-', got '$IN_BRAND'"
+          [[ "$IN_BRAND" =~ ^-[A-Za-z0-9._+@~=,:#%-]+$ ]] \
+            || bad "brand must start with '-' and use only [A-Za-z0-9._+@~=,:#%-], got '$IN_BRAND'"
           [[ -n "$IN_BUILD_DATE" ]] || bad "build_date must not be empty"
+          [[ "$IN_BUILD_DATE" != *$'\n'* ]] || bad "build_date must be single-line"
+          [[ "$IN_BUILD_USER" =~ ^[A-Za-z0-9._-]+$ ]] || bad "build_user must match [A-Za-z0-9._-]+"
+          [[ "$IN_BUILD_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || bad "build_host must match [A-Za-z0-9._-]+"
+          [[ "$IN_BUILD_VERSION" =~ ^[0-9]+$ ]] || bad "build_version must be numeric"
 
-          [[ "$IN_TOOLCHAIN" != "custom" || -n "$IN_CUSTOM_TC_URL" ]] || \
-            bad "custom_toolchain_url is required when toolchain=custom"
+          if [[ "$IN_TOOLCHAIN" == "custom" ]]; then
+            [[ -n "$IN_CUSTOM_TC_URL" ]] || bad "custom_toolchain_url is required when toolchain=custom"
+            [[ "$IN_CUSTOM_TC_URL" =~ ^https?:// ]] || bad "custom_toolchain_url must be an absolute URL"
+          fi
+
           [[ -n "$IN_MANAGER_REF" ]] || bad "manager_ref must not be empty"
-          [[ "$IN_MANAGER_SOURCE" != "download-release" || -n "$IN_MANAGER_APK_URL" ]] || \
-            bad "manager_apk_url is required when manager_source=download-release"
-          [[ "$IN_MANAGER_SOURCE" != "download-release" || "$IN_MANAGER_APK_URL" =~ ^https:// ]] || \
-            bad "manager_apk_url must be an absolute https URL"
+          if [[ "$IN_MANAGER_SOURCE" == "download-release" ]]; then
+            [[ -n "$IN_MANAGER_APK_URL" ]] || bad "manager_apk_url is required when manager_source=download-release"
+            [[ "$IN_MANAGER_APK_URL" =~ ^https:// ]] || bad "manager_apk_url must be an absolute https URL"
+          fi
 
           [[ "$FAIL" -eq 0 ]] || { echo "Phase 1 failed; see the errors above."; exit 1; }
           echo "PASS: inputs valid"
 
-      - name: Phase 1b — derive device name and toolchain label
+      - name: Phase 1b — derive identity and create directories
         run: |
           set -Eeuo pipefail
           DEVICE="${IN_DEFCONFIG#exynos9810-}"
@@ -237,12 +250,26 @@ jobs:
             star2lte|starlte|crownlte) : ;;
             *) echo "::error::could not derive a device name from '$IN_DEFCONFIG' (got '$DEVICE')"; exit 1 ;;
           esac
+          mkdir -p "$LOG_DIR" "$ARTIFACT_DIR"
           {
             echo "DEVICE=$DEVICE"
             echo "TOOLCHAIN_LABEL=$IN_TOOLCHAIN"
             echo "DEFCONFIG=$IN_DEFCONFIG"
+            echo "BUILD_TAG=exynos9810-${DEVICE}-xxksu-susfs-${IN_TOOLCHAIN}-$(date -u +%Y%m%d-%H%M)-r${GITHUB_RUN_ID}"
           } >> "$GITHUB_ENV"
-          echo "device=$DEVICE toolchain=$IN_TOOLCHAIN defconfig=$IN_DEFCONFIG"
+          {
+            echo "device=$DEVICE"
+            echo "toolchain=$IN_TOOLCHAIN"
+            echo "defconfig=$IN_DEFCONFIG"
+            echo "brand=$IN_BRAND"
+            echo "base_ref=$IN_BASE_REF"
+            echo "manager_source=$IN_MANAGER_SOURCE"
+            echo "manager_ref=$IN_MANAGER_REF"
+            echo "bbr=$IN_ENABLE_BBR"
+            echo "sched_debug=$IN_ENABLE_SCHED_DEBUG"
+            echo "do_release=$IN_DO_RELEASE"
+          } > "$LOG_DIR/inputs.txt"
+          cat "$LOG_DIR/inputs.txt"
 
       # ── PHASE 2 — dependencies ────────────────────────────────────────────
       - name: Phase 2 — install build dependencies
@@ -253,10 +280,12 @@ jobs:
             bc bison build-essential ccache cpio curl flex git jq \
             libelf-dev libssl-dev lz4 lzop python3 rsync unzip zip zstd wget \
             binutils-aarch64-linux-gnu
+          MISSING=0
           for t in bc bison ccache cpio curl flex git jq lz4 lzop python3 rsync \
-                   unzip zip zstd wget aarch64-linux-gnu-ld; do
-            command -v "$t" >/dev/null || { echo "::error::missing dependency after install: $t"; exit 1; }
+                   unzip zip zstd wget aarch64-linux-gnu-ld od sha256sum; do
+            command -v "$t" >/dev/null || { echo "::error::missing dependency after install: $t"; MISSING=1; }
           done
+          [[ "$MISSING" -eq 0 ]] || exit 1
           echo "PASS: dependencies installed"
 
       # ── PHASE 3 — toolchain ───────────────────────────────────────────────
@@ -273,10 +302,11 @@ jobs:
               FMT="tar.gz" ;;
             neutron19|neutron20|neutron21|neutron22|neutron23)
               MAJOR="${IN_TOOLCHAIN#neutron}"
-              echo "Resolving latest Neutron release declaring Clang Version: ${MAJOR}."
-              RELEASES="$(curl -fsSL --retry 5 --retry-delay 5 \
-                'https://api.github.com/repos/Neutron-Toolchains/clang-build-catalogue/releases?per_page=100')" || {
-                  echo "::error::GitHub API release listing failed"; exit 1; }
+              echo "resolving latest Neutron release declaring Clang Version: ${MAJOR}."
+              if ! RELEASES="$(curl -fsSL --retry 5 --retry-delay 5 \
+                    'https://api.github.com/repos/Neutron-Toolchains/clang-build-catalogue/releases?per_page=100')"; then
+                echo "::error::GitHub API release listing failed"; exit 1
+              fi
               TAG="$(printf '%s' "$RELEASES" | jq -r --arg p "Clang Version: ${MAJOR}." '
                 [ .[]
                   | select(.draft == false)
@@ -304,7 +334,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           ARCHIVE="/tmp/toolchain.archive"
-          rm -rf "$TC_DIR"
+          sudo rm -rf "$TC_DIR" "$ARCHIVE"
           sudo mkdir -p "$TC_DIR"
           sudo chown "$(id -u):$(id -g)" "$TC_DIR"
           HOST="$(printf '%s' "$TC_URL" | sed -E 's#^[a-z]+://([^/]+)/.*#\1#')"
@@ -318,37 +348,88 @@ jobs:
             curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 900 -o "$ARCHIVE" "$TC_URL"
           fi
           [[ -s "$ARCHIVE" ]] || { echo "::error::toolchain download failed or empty ($HOST)"; exit 1; }
-          case "$TC_FMT" in
-            tar.xz)  tar -C "$TC_DIR" --strip-components=1 -xJf "$ARCHIVE" ;;
-            tar.gz)  tar -C "$TC_DIR" --strip-components=1 -axf "$ARCHIVE" ;;
-            tar.zst) tar -C "$TC_DIR" --strip-components=1 --zstd -xf "$ARCHIVE" ;;
-            auto)    tar -C "$TC_DIR" --strip-components=1 -axf "$ARCHIVE" ;;
-            *) echo "::error::unknown archive format '$TC_FMT'"; exit 1 ;;
+
+          # The saved file has no suffix, so neither the URL extension nor tar's
+          # -a is reliable. Sniff the container from magic bytes instead.
+          MAGIC="$(od -An -tx1 -N4 "$ARCHIVE" | tr -d ' \n')"
+          case "$MAGIC" in
+            1f8b*)          DECOMP=(gzip) ;;
+            fd377a585a00*)  DECOMP=(xz)   ;;
+            28b52ffd*)      DECOMP=(zstd) ;;
+            *)
+              case "$TC_FMT" in
+                tar.xz)  DECOMP=(xz)   ;;
+                tar.gz)  DECOMP=(gzip) ;;
+                tar.zst) DECOMP=(zstd) ;;
+                auto)    DECOMP=(none) ;;
+                *) echo "::error::unknown archive format '$TC_FMT' (magic $MAGIC)"; exit 1 ;;
+              esac ;;
           esac
-          echo "extracted $(find "$TC_DIR" -type f | wc -l) file(s)"
+          echo "archive magic $MAGIC; decompressor ${DECOMP[0]}"
+
+          # No --strip-components: gitiles +archive entries are already relative
+          # to the archived directory (bin/clang, lib/...), so stripping would
+          # dissolve bin/. kernel.org, Neutron and custom archives carry a real
+          # top-level directory. Phase 3c resolves both shapes.
+          case "${DECOMP[0]}" in
+            gzip) tar -C "$TC_DIR" -xzf "$ARCHIVE" ;;
+            xz)   tar -C "$TC_DIR" -xJf "$ARCHIVE" ;;
+            zstd) tar -C "$TC_DIR" --zstd -xf "$ARCHIVE" ;;
+            none) tar -C "$TC_DIR" -xf "$ARCHIVE" ;;
+          esac
+          COUNT="$(find "$TC_DIR" -type f | wc -l)"
+          [[ "$COUNT" -gt 0 ]] || { echo "::error::extraction produced no files under $TC_DIR"; exit 1; }
+          echo "extracted $COUNT file(s)"
+          find "$TC_DIR" -maxdepth 2 | sort | sed -n 1,40p | tee "$LOG_DIR/toolchain-layout.txt"
 
       - name: Phase 3c — locate clang, expose it, verify
         run: |
           set -Eeuo pipefail
-          CLANG_BIN="$(find "$TC_DIR" -type f -name clang -perm -u+x | sort | sed -n 1p)"
-          [[ -n "$CLANG_BIN" ]] || {
-            echo "::error::no clang binary found under $TC_DIR"; exit 1; }
+          # Symlinks included (AOSP ships bin/clang as a link). Categories are
+          # tried in order and the first non-empty one wins — sorting the union
+          # could promote an unrelated clang over bin/clang.
+          pick() { find "$TC_DIR" "$@" 2>/dev/null | sed -n 1p; }
+          CLANG_BIN=""
+          for probe in "-type f -name clang -path */bin/clang" \
+                       "-type l -name clang -path */bin/clang" \
+                       "-type f -name clang" \
+                       "-type l -name clang"; do
+            # shellcheck disable=SC2086
+            CLANG_BIN="$(pick $probe)"
+            [[ -n "$CLANG_BIN" ]] && break
+          done
+          if [[ -z "$CLANG_BIN" ]]; then
+            echo "::error::no clang binary found under $TC_DIR"
+            echo "--- layout (maxdepth 3) ---"
+            find "$TC_DIR" -maxdepth 3 | sort | sed -n 1,80p
+            echo "--- anything named clang* ---"
+            find "$TC_DIR" -name 'clang*' | sort | sed -n 1,40p || true
+            exit 1
+          fi
           BIN_DIR="$(dirname "$CLANG_BIN")"
-          echo "clang: $CLANG_BIN"
+          echo "clang: $CLANG_BIN -> $(readlink -f "$CLANG_BIN" 2>/dev/null || echo '<unresolvable>')"
+          echo "bin dir: $BIN_DIR"
+
+          # gitiles archives do not always preserve the exec bit.
           chmod +x "$BIN_DIR"/* 2>/dev/null || true
+          [[ -x "$CLANG_BIN" ]] || { echo "::error::$CLANG_BIN is not executable"; exit 1; }
+
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           export PATH="$BIN_DIR:$PATH"
+          hash -r
+
           clang --version
           ld.lld --version
           aarch64-linux-gnu-ld --version | sed -n 1p
+          MISSING=0
           for b in ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip; do
-            command -v "$b" >/dev/null || { echo "::error::toolchain lacks $b"; exit 1; }
+            command -v "$b" >/dev/null || { echo "::error::toolchain lacks $b (bin dir $BIN_DIR)"; MISSING=1; }
           done
+          [[ "$MISSING" -eq 0 ]] || exit 1
           {
             echo "CLANG_VERSION=$(clang --version | sed -n 1p)"
             echo "TC_BIN_DIR=$BIN_DIR"
           } >> "$GITHUB_ENV"
-          mkdir -p "$LOG_DIR"
           clang --version > "$LOG_DIR/toolchain.txt"
           ld.lld --version >> "$LOG_DIR/toolchain.txt"
 
@@ -356,78 +437,89 @@ jobs:
       - name: Phase 4 — check out the kernel at base_ref
         uses: actions/checkout@v4
         with:
-          repository: gavdoc38/android_kernel_samsung_exynos9810
+          repository: ${{ env.KERNEL_REPO }}
           ref: ${{ inputs.base_ref }}
           path: kernel
           fetch-depth: 1
-          submodules: recursive
+          submodules: false
           clean: true
 
       # ── PHASE 5 — verify source ───────────────────────────────────────────
-      - name: Phase 5 — verify kernel source shape
+      - name: Phase 5a — populate every submodule
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -Eeuo pipefail
+          git submodule sync --recursive
+          if ! git submodule update --init --recursive --depth 1 2>&1 | tee "$LOG_DIR/submodules.log"; then
+            echo "::warning::shallow submodule fetch failed; retrying at full depth"
+            git submodule update --init --recursive 2>&1 | tee -a "$LOG_DIR/submodules.log"
+          fi
+          for sm in KernelSU fgetpriority; do
+            if [[ ! -e "$sm" ]]; then
+              echo "::error::submodule '$sm' not populated"; exit 1
+            fi
+            echo "OK: $sm @ $(git -C "$sm" rev-parse HEAD)"
+          done
+
+      - name: Phase 5b — verify kernel source shape
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
           FAIL=0
-          chk() { if eval "$2"; then echo "OK:    $1"; else echo "::error::$1"; FAIL=1; fi; }
-
           HEAD="$(git rev-parse HEAD)"
-          [[ "$HEAD" == "$IN_BASE_REF" ]] || { echo "::error::HEAD $HEAD != base_ref $IN_BASE_REF"; FAIL=1; }
-
-          chk "defconfig arch/arm64/configs/${DEFCONFIG} exists" "[[ -f 'arch/arm64/configs/${DEFCONFIG}' ]]"
-          chk "drivers/kernelsu exists"                       "[[ -e drivers/kernelsu ]]"
-          chk "fs/susfs.c exists"                             "[[ -f fs/susfs.c ]]"
-          chk "drivers/Makefile wires CONFIG_KSU"             "grep -qE 'obj-\\\$\(CONFIG_KSU\) \+= kernelsu/' drivers/Makefile"
-          chk "fs/Makefile wires CONFIG_KSU_SUSFS"            "grep -qE 'obj-\\\$\(CONFIG_KSU_SUSFS\) \+= susfs.o' fs/Makefile"
-
+          if [[ "$HEAD" != "$IN_BASE_REF" ]]; then
+            echo "::error::HEAD $HEAD != base_ref $IN_BASE_REF"; FAIL=1
+          fi
+          [[ -f "arch/arm64/configs/${DEFCONFIG}" ]] \
+            || { echo "::error::defconfig arch/arm64/configs/${DEFCONFIG} is missing"; FAIL=1; }
+          [[ -e drivers/kernelsu || -L drivers/kernelsu ]] \
+            || { echo "::error::drivers/kernelsu is missing"; FAIL=1; }
+          [[ -f fs/susfs.c ]] || { echo "::error::fs/susfs.c is missing"; FAIL=1; }
+          grep -qE 'obj-\$\(CONFIG_KSU\) \+= kernelsu/' drivers/Makefile \
+            || { echo "::error::drivers/Makefile does not wire CONFIG_KSU"; FAIL=1; }
+          grep -qE 'obj-\$\(CONFIG_KSU_SUSFS\) \+= susfs.o' fs/Makefile \
+            || { echo "::error::fs/Makefile does not wire CONFIG_KSU_SUSFS"; FAIL=1; }
+          if [[ -L drivers/kernelsu ]]; then
+            echo "drivers/kernelsu is a symlink -> $(readlink drivers/kernelsu)"
+            [[ -d drivers/kernelsu ]] || { echo "::error::drivers/kernelsu symlink does not resolve"; FAIL=1; }
+          fi
           [[ "$FAIL" -eq 0 ]] || exit 1
 
           KSU_URL="$(git config -f .gitmodules --get submodule.KernelSU.url || true)"
-          KSU_SHA="$(git submodule status KernelSU 2>/dev/null | awk '{print $1}' | tr -d '+-' || true)"
+          KSU_SHA="$(git ls-tree HEAD KernelSU | awk '{print $3}')"
           [[ -n "$KSU_URL" ]] || { echo "::error::no submodule.KernelSU.url in .gitmodules"; exit 1; }
-          [[ -n "$KSU_SHA" ]] || { echo "::error::could not read the KernelSU submodule commit"; exit 1; }
+          [[ "$KSU_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read the KernelSU gitlink"; exit 1; }
+          ACTUAL_SHA="$(git -C KernelSU rev-parse HEAD)"
+          [[ "$ACTUAL_SHA" == "$KSU_SHA" ]] || {
+            echo "::error::checked-out KernelSU $ACTUAL_SHA != gitlink $KSU_SHA"; exit 1; }
           {
             echo "KERNEL_COMMIT=$HEAD"
             echo "KSU_SUBMODULE_URL=$KSU_URL"
             echo "KSU_SUBMODULE_SHA=$KSU_SHA"
           } >> "$GITHUB_ENV"
           echo "kernel commit: $HEAD"
-          echo "xxKSU submodule: $KSU_URL @ $KSU_SHA"
-
-      - name: Phase 5b — populate every submodule
-        working-directory: ${{ env.KERNEL_DIR }}
-        run: |
-          set -Eeuo pipefail
-          git submodule sync --recursive
-          git submodule update --init --recursive --depth 1
-          for sm in KernelSU fgetpriority; do
-            [[ -e "$sm" ]] || { echo "::error::submodule '$sm' not populated"; exit 1; }
-            echo "OK: $sm @ $(git -C "$sm" rev-parse HEAD)"
-          done
+          echo "xxKSU: $KSU_URL @ $KSU_SHA"
 
       # ── PHASE 6 — UAPI from source ────────────────────────────────────────
       - name: Phase 6 — identify the kernel UAPI version from source
         run: |
           set -Eeuo pipefail
-          mkdir -p "$LOG_DIR"
-          mapfile -t HITS < <(grep -rInE \
-            'KERNEL_SU_UAPI_VERSION|KSU_UAPI_VERSION|UAPI_VERSION|uapi_version' \
-            "$KSU_DIR" --include='*.h' --include='*.c' 2>/dev/null || true)
-          printf '%s\n' "${HITS[@]}" > "$LOG_DIR/uapi-scan.txt" || true
-          printf '%s\n' "${HITS[@]}"
+          grep -rInE 'KERNEL_SU_UAPI_VERSION|KSU_UAPI_VERSION|UAPI_VERSION|uapi_version' \
+            "$KSU_DIR" --include='*.h' --include='*.c' > "$LOG_DIR/uapi-scan.txt" 2>/dev/null || true
+          cat "$LOG_DIR/uapi-scan.txt" || true
 
           FILE=""; SYM=""; VAL=""
-          for line in "${HITS[@]}"; do
+          while IFS= read -r line; do
             if [[ "$line" =~ ^([^:]+):([0-9]+):.*(KERNEL_SU_UAPI_VERSION|KSU_UAPI_VERSION|UAPI_VERSION)[[:space:]]*=[[:space:]]*([0-9]+) ]]; then
               FILE="${BASH_REMATCH[1]}"; SYM="${BASH_REMATCH[3]}"; VAL="${BASH_REMATCH[4]}"
               break
             fi
-          done
+          done < "$LOG_DIR/uapi-scan.txt"
           if [[ -z "$VAL" ]]; then
-            echo "::error::UNVERIFIED — REQUIRES CONFIRMATION: could not identify a UAPI version constant in $KSU_DIR"
+            echo "::error::UNVERIFIED — REQUIRES CONFIRMATION: no UAPI version constant in $KSU_DIR"
             exit 1
           fi
-          echo "UAPI $VAL from $FILE ($SYM)"
+          echo "UAPI v$VAL from $FILE ($SYM)"
           case "$VAL" in
             4|5|6) : ;;
             *) echo "::error::unexpected UAPI value $VAL"; exit 1 ;;
@@ -439,7 +531,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       # ── PHASE 7 — configure ───────────────────────────────────────────────
-      - name: Phase 7a — inspect the real hook-method Kconfig
+      - name: Phase 7a — resolve the real hook method from Kconfig
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
@@ -448,37 +540,40 @@ jobs:
           for s in KSU_HACK_ARM64_BRANCH_LINK KSU_TAMPER_SYSCALL_TABLE KSU_LSM_SECURITY_HOOKS; do
             grep -qE "^config ${s}\$" "$KC" || { echo "::error::config $s absent from $KC"; exit 1; }
           done
-          if grep -A3 '^config KSU_HACK_ARM64_BRANCH_LINK$' "$KC" | grep -q 'depends on !KSU_TAMPER_SYSCALL_TABLE'; then
-            echo "HOOK=BRANCH_LINK (Kconfig forbids syscall-table alongside it)"
-            echo "HOOK_SYMBOL=CONFIG_KSU_HACK_ARM64_BRANCH_LINK" >> "$GITHUB_ENV"
-            echo "HOOK_OFF=CONFIG_KSU_TAMPER_SYSCALL_TABLE" >> "$GITHUB_ENV"
-          elif grep -A3 '^config KSU_TAMPER_SYSCALL_TABLE$' "$KC" | grep -q 'depends on !KSU_HACK_ARM64_BRANCH_LINK'; then
-            echo "HOOK=SYSCALL_TABLE"
-            echo "HOOK_SYMBOL=CONFIG_KSU_TAMPER_SYSCALL_TABLE" >> "$GITHUB_ENV"
-            echo "HOOK_OFF=CONFIG_KSU_HACK_ARM64_BRANCH_LINK" >> "$GITHUB_ENV"
+          # 8 lines of lookahead: the exclusion is the 4th depends-on line.
+          if grep -A8 '^config KSU_HACK_ARM64_BRANCH_LINK$' "$KC" | grep -q 'depends on !KSU_TAMPER_SYSCALL_TABLE'; then
+            HOOK_ON=CONFIG_KSU_HACK_ARM64_BRANCH_LINK
+            HOOK_OFF=CONFIG_KSU_TAMPER_SYSCALL_TABLE
+          elif grep -A8 '^config KSU_TAMPER_SYSCALL_TABLE$' "$KC" | grep -q 'depends on !KSU_HACK_ARM64_BRANCH_LINK'; then
+            HOOK_ON=CONFIG_KSU_TAMPER_SYSCALL_TABLE
+            HOOK_OFF=CONFIG_KSU_HACK_ARM64_BRANCH_LINK
           else
-            echo "::error::cannot prove which hook method this commit expects — inspect $KC"
-            exit 1
+            echo "::error::cannot prove which hook method this commit expects — inspect $KC"; exit 1
           fi
+          echo "hook method: $HOOK_ON (disabling $HOOK_OFF)"
+          {
+            echo "HOOK_SYMBOL=$HOOK_ON"
+            echo "HOOK_OFF_SYMBOL=$HOOK_OFF"
+          } >> "$GITHUB_ENV"
 
-      - name: Phase 7b — mrproper and base defconfig
+      - name: Phase 7b — mrproper and apply the base defconfig
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
-          make ARCH=arm64 mrproper
+          make ARCH=arm64 mrproper 2>&1 | tee "$LOG_DIR/mrproper.log"
           make ARCH=arm64 "$DEFCONFIG" 2>&1 | tee "$LOG_DIR/defconfig.log"
-          [[ -f .config ]] || { echo "::error::defconfig produced no .config"; exit 1; }
+          [[ -s .config ]] || { echo "::error::defconfig produced no .config"; exit 1; }
 
-      - name: Phase 7c — build and filter the config fragment
+      - name: Phase 7c — build the fragment and filter it against Kconfig
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
-          RAW="/tmp/exynos9810.fragment.raw"
-          OUT="/tmp/exynos9810.fragment"
+          RAW="/tmp/fragment.raw"
+          rm -f "$RAW" "$FRAGMENT"
           {
             echo "CONFIG_KSU=y"
             echo "${HOOK_SYMBOL}=y"
-            echo "# ${HOOK_OFF} is not set"
+            echo "# ${HOOK_OFF_SYMBOL} is not set"
             echo "CONFIG_KSU_LSM_SECURITY_HOOKS=y"
             echo "CONFIG_KSU_SUSFS=y"
             echo "CONFIG_KSU_SUSFS_SUS_PATH=y"
@@ -496,119 +591,150 @@ jobs:
             echo "CONFIG_KSU_FEATURE_ADBROOT=y"
           } > "$RAW"
 
-          KCS=("$KSU_DIR/kernel/Kconfig" "$KSU_DIR"/kernel/Kconfig.*)
-          exists() { grep -qhE "^(menu)?config $1\$" "${KCS[@]}" 2>/dev/null; }
+          KCS=("$KSU_DIR/kernel/Kconfig")
+          while IFS= read -r extra; do KCS+=("$extra"); done < <(find "$KSU_DIR/kernel" -name 'Kconfig*' ! -path "$KSU_DIR/kernel/Kconfig")
+          ksym_exists() { grep -qhE "^(menu)?config $1\$" "${KCS[@]}" 2>/dev/null; }
 
-          : > "$OUT"
+          : > "$FRAGMENT"
           DROPPED=()
           while IFS= read -r line; do
             sym="$(sed -E 's/^# (CONFIG_[A-Za-z0-9_]+) is not set$/\1/; s/^(CONFIG_[A-Za-z0-9_]+)=.*/\1/' <<<"$line")"
-            if exists "${sym#CONFIG_}"; then
-              echo "$line" >> "$OUT"
+            if ksym_exists "${sym#CONFIG_}"; then
+              printf '%s\n' "$line" >> "$FRAGMENT"
             else
               DROPPED+=("$sym")
-              echo "not in this Kconfig, dropped: $sym"
+              echo "not defined in xxKSU Kconfig, dropped: $sym"
             fi
           done < "$RAW"
 
-          # Core symbols must survive.
+          # Core symbols must survive; a drop here means the tree moved.
           for s in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_LSM_SECURITY_HOOKS "$HOOK_SYMBOL"; do
-            grep -qx "${s}=y" "$OUT" || { echo "::error::required symbol $s was dropped"; exit 1; }
+            grep -qx "${s}=y" "$FRAGMENT" || { echo "::error::required symbol $s was dropped"; exit 1; }
           done
-          if grep -qx 'CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' "$OUT" && grep -qx 'CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y' "$OUT"; then
-            echo "::error::both hook methods enabled at once"
-            exit 1
+          if grep -qx 'CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' "$FRAGMENT" \
+             && grep -qx 'CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y' "$FRAGMENT"; then
+            echo "::error::both hook methods enabled simultaneously"; exit 1
           fi
           printf '%s\n' "${DROPPED[@]}" > "$LOG_DIR/fragment-dropped.txt" || true
-          {
-            echo "DROPPED_SYMBOLS=$( ((${#DROPPED[@]})) && printf '%s ' "${DROPPED[@]}" || true)"
-          } >> "$GITHUB_ENV"
-          cat "$OUT"
+          if [[ "${#DROPPED[@]}" -gt 0 ]]; then
+            echo "DROPPED_SYMBOLS=${DROPPED[*]}" >> "$GITHUB_ENV"
+          else
+            echo "DROPPED_SYMBOLS=" >> "$GITHUB_ENV"
+          fi
+          cat "$FRAGMENT"
 
-      # ── PHASE 8 / 9 — BBR and scheduler debug ─────────────────────────────
-      - name: Phase 8 — append BBR settings
+      - name: Phase 7d — append kernel-core prerequisites
+        working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
-          F="/tmp/exynos9810.fragment"
+          # Symbols outside the KSU Kconfig, so they bypass the filter above.
+          # Each is only appended when the main Kconfig actually defines it.
+          core_exists() { grep -rqE "^(menu)?config $1\$" Kconfig init/Kconfig security/Kconfig 2>/dev/null; }
+          add() { if core_exists "$1"; then printf '%s\n' "$2" >> "$FRAGMENT"; else echo "not in main Kconfig, skipped: $1"; fi; }
+
+          add SECURITY              "CONFIG_SECURITY=y"
+          add SECURITY_SELINUX      "CONFIG_SECURITY_SELINUX=y"
+          add KERNEL_GZIP           "CONFIG_KERNEL_GZIP=y"
+          add LOCALVERSION          'CONFIG_LOCALVERSION=""'
+          add LOCALVERSION_AUTO     "# CONFIG_LOCALVERSION_AUTO is not set"
+
+          for s in SECURITY SECURITY_SELINUX KERNEL_GZIP LOCALVERSION; do
+            core_exists "$s" || { echo "::error::kernel-core symbol $s is missing from the tree"; exit 1; }
+          done
+          echo "--- fragment ---"; cat "$FRAGMENT"
+
+      # ── PHASE 8 / 9 — feature toggles ─────────────────────────────────────
+      - name: Phase 8 — BBR settings
+        run: |
+          set -Eeuo pipefail
           if [[ "$IN_ENABLE_BBR" == "true" ]]; then
-            cat >> "$F" <<'EOF'
+            cat >> "$FRAGMENT" <<'EOF'
           CONFIG_TCP_CONG_ADVANCED=y
           CONFIG_TCP_CONG_BBR=y
           CONFIG_DEFAULT_BBR=y
           CONFIG_DEFAULT_TCP_CONG="bbr"
           CONFIG_NET_SCH_FQ=y
           EOF
-            echo "BBR: requested"
+            echo "BBR requested"
           else
-            cat >> "$F" <<'EOF'
+            cat >> "$FRAGMENT" <<'EOF'
           # CONFIG_TCP_CONG_BBR is not set
           # CONFIG_DEFAULT_BBR is not set
           CONFIG_DEFAULT_TCP_CONG="cubic"
           EOF
-            echo "BBR: disabled"
+            echo "BBR disabled"
           fi
-          cat "$F"
 
-      - name: Phase 9 — append scheduler debug settings
+      - name: Phase 9 — scheduler debug settings
         run: |
           set -Eeuo pipefail
-          F="/tmp/exynos9810.fragment"
           if [[ "$IN_ENABLE_SCHED_DEBUG" == "true" ]]; then
-            cat >> "$F" <<'EOF'
+            cat >> "$FRAGMENT" <<'EOF'
           CONFIG_SCHED_DEBUG=y
           CONFIG_SCHEDSTATS=y
           CONFIG_DEBUG_FS=y
           EOF
-            echo "scheduler debug: requested"
+            echo "scheduler debug requested"
           else
-            cat >> "$F" <<'EOF'
+            cat >> "$FRAGMENT" <<'EOF'
           # CONFIG_SCHED_DEBUG is not set
           # CONFIG_SCHEDSTATS is not set
           # CONFIG_DEBUG_FS is not set
           EOF
-            echo "scheduler debug: disabled"
+            echo "scheduler debug disabled"
           fi
+          echo "--- final fragment ---"; cat "$FRAGMENT"
 
-      # ── PHASE 10 — merge and verify the final .config ─────────────────────
-      - name: Phase 10a — merge fragment and olddefconfig
+      # ── PHASE 10 — merge and verify ───────────────────────────────────────
+      - name: Phase 10a — merge the fragment and olddefconfig
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
-          ./scripts/kconfig/merge_config.sh -m -O . .config /tmp/exynos9810.fragment 2>&1 | tee "$LOG_DIR/merge-config.log"
-          make ARCH=arm64 olddefconfig 2>&1 | tee -a "$LOG_DIR/merge-config.log"
+          [[ -x scripts/kconfig/merge_config.sh ]] || { echo "::error::merge_config.sh missing"; exit 1; }
+          ./scripts/kconfig/merge_config.sh -m -O . .config "$FRAGMENT" 2>&1 | tee "$LOG_DIR/merge-config.log"
+          # shellcheck disable=SC2086
+          make ARCH=arm64 $MK_TOOLS $MK_CROSS olddefconfig 2>&1 | tee -a "$LOG_DIR/merge-config.log"
           cp .config "$LOG_DIR/final.config"
-          grep -E '^CONFIG_(KSU|TCP_CONG|DEFAULT_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|SCHED_DEBUG|SCHEDSTATS|DEBUG_FS)' .config \
-            | tee "$LOG_DIR/config-relevant.txt" || true
+          grep -E '^CONFIG_(KSU|TCP_CONG|DEFAULT_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|SCHED_DEBUG|SCHEDSTATS|DEBUG_FS|KERNEL_GZIP|LOCALVERSION)' \
+            .config | tee "$LOG_DIR/config-relevant.txt" || true
 
-      - name: Phase 10b — fail closed on the merged config
+      - name: Phase 10b — fail closed on the merged .config
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
           CFG=".config"
           FAIL=0
-          want_on()  { grep -qx "$1=y" "$CFG" || { echo "::error::required $1=y is missing from the final .config"; FAIL=1; }; }
-          want_off() { grep -qx "# $1 is not set" "$CFG" || grep -qx "$1=n" "$CFG" \
-                         || { echo "::error::$1 must not be enabled"; FAIL=1; }; }
+          want_on() { grep -qx "$1=y" "$CFG" || { echo "::error::required $1=y missing from the final .config"; FAIL=1; }; }
+          want_off() {
+            if grep -qx "# $1 is not set" "$CFG" || grep -qx "$1=n" "$CFG"; then :;
+            else echo "::error::$1 must not be enabled"; FAIL=1; fi
+          }
 
           want_on CONFIG_KSU
           want_on CONFIG_KSU_SUSFS
+          want_on CONFIG_KSU_LSM_SECURITY_HOOKS
           want_on "$HOOK_SYMBOL"
-          want_off "$HOOK_OFF"
-          grep -qx 'CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' "$CFG" && grep -qx 'CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y' "$CFG" \
-            && { echo "::error::both hook methods enabled"; FAIL=1; }
+          want_off "$HOOK_OFF_SYMBOL"
+          want_on CONFIG_KERNEL_GZIP
+          if grep -qx 'CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' "$CFG" \
+             && grep -qx 'CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y' "$CFG"; then
+            echo "::error::both hook methods are enabled"; FAIL=1
+          fi
 
           if [[ "$IN_ENABLE_BBR" == "true" ]]; then
             want_on CONFIG_TCP_CONG_ADVANCED
             want_on CONFIG_TCP_CONG_BBR
             want_on CONFIG_DEFAULT_BBR
             want_on CONFIG_NET_SCH_FQ
-            grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG" \
-              || { echo "::error::CONFIG_DEFAULT_TCP_CONG is not \"bbr\""; FAIL=1; }
+            if ! grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG"; then
+              echo "::error::CONFIG_DEFAULT_TCP_CONG is not \"bbr\""; FAIL=1
+            fi
           else
             want_off CONFIG_TCP_CONG_BBR
             want_off CONFIG_DEFAULT_BBR
-            grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG" \
-              && { echo "::error::DEFAULT_TCP_CONG is bbr although enable_bbr=false"; FAIL=1; }
+            if grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG"; then
+              echo "::error::DEFAULT_TCP_CONG is bbr although enable_bbr=false"; FAIL=1
+            fi
           fi
 
           if [[ "$IN_ENABLE_SCHED_DEBUG" == "true" ]]; then
@@ -627,7 +753,11 @@ jobs:
       # ── PHASE 11 — build ──────────────────────────────────────────────────
       - name: Phase 11a — build SELinux headers
         working-directory: ${{ env.KERNEL_DIR }}
-        run: make ARCH=arm64 -j"$(nproc)" security/selinux/ 2>&1 | tee "$LOG_DIR/selinux-headers.log"
+        run: |
+          set -Eeuo pipefail
+          # shellcheck disable=SC2086
+          make ARCH=arm64 $MK_TOOLS $MK_CROSS -j"$(nproc)" security/selinux/ \
+            2>&1 | tee "$LOG_DIR/selinux-headers.log"
 
       - name: Phase 11b — build Image.gz and dtbs
         working-directory: ${{ env.KERNEL_DIR }}
@@ -638,17 +768,30 @@ jobs:
           KBUILD_BUILD_TIMESTAMP: ${{ inputs.build_date }}
         run: |
           set -Eeuo pipefail
-          make ARCH=arm64 LOCALVERSION="${IN_BRAND}" -j"$(nproc)" Image.gz dtbs 2>&1 | tee "$LOG_DIR/build.log"
+          # shellcheck disable=SC2086
+          make ARCH=arm64 $MK_TOOLS $MK_CROSS \
+            KCFLAGS="$KCFLAGS_EXTRA" LDFLAGS="-fuse-ld=lld" KBUILD_LDFLAGS="-fuse-ld=lld" \
+            LOCALVERSION="$IN_BRAND" -j"$(nproc)" Image.gz dtbs \
+            2>&1 | tee "$LOG_DIR/build.log"
 
-      - name: Phase 11c — verify Image.gz
+      - name: Phase 11c — verify Image.gz and the reported release
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
           IMG="arch/arm64/boot/Image.gz"
           [[ -s "$IMG" ]] || { echo "::error::$IMG is missing or empty"; exit 1; }
           MAGIC="$(od -An -tx1 -N2 "$IMG" | tr -d ' \n')"
-          [[ "$MAGIC" == "1f8b" ]] || { echo "::error::$IMG gzip magic is '$MAGIC', expected '1f8b'"; exit 1; }
-          echo "OK: $IMG $(stat -c%s "$IMG") bytes, magic 1f8b"
+          [[ "$MAGIC" == "1f8b" ]] || { echo "::error::$IMG magic is '$MAGIC', expected '1f8b'"; exit 1; }
+          echo "OK: $IMG $(stat -c%s "$IMG") bytes, gzip magic"
+          # shellcheck disable=SC2086
+          REL="$(make --no-print-directory ARCH=arm64 $MK_TOOLS $MK_CROSS \
+                 LOCALVERSION="$IN_BRAND" kernelrelease | sed -n 1p)"
+          [[ -n "$REL" ]] || { echo "::error::kernelrelease returned nothing"; exit 1; }
+          case "$REL" in
+            *"$IN_BRAND"*) echo "OK: release '$REL' carries the brand" ;;
+            *) echo "::error::release '$REL' does not contain brand '$IN_BRAND'"; exit 1 ;;
+          esac
+          echo "KERNEL_RELEASE=$REL" >> "$GITHUB_ENV"
 
       # ── PHASE 12 — manager ────────────────────────────────────────────────
       - name: Phase 12a — build the manager from source
@@ -657,48 +800,62 @@ jobs:
           set -Eeuo pipefail
           [[ "$IN_MANAGER_REF" =~ ^[0-9a-f]{40}$ ]] || {
             echo "::error::manager_ref must be a full 40-hex SHA when building from source, got '$IN_MANAGER_REF'"; exit 1; }
-          git clone --no-checkout "https://github.com/${KSU_REPO}.git" "$MANAGER_DIR"
-          git -C "$MANAGER_DIR" checkout --detach "$IN_MANAGER_REF"
+          git clone --no-checkout "https://github.com/${KSU_REPO}.git" "$MANAGER_DIR" 2>&1 | tee "$LOG_DIR/manager-clone.log"
+          git -C "$MANAGER_DIR" checkout --detach "$IN_MANAGER_REF" 2>&1 | tee -a "$LOG_DIR/manager-clone.log"
           [[ "$(git -C "$MANAGER_DIR" rev-parse HEAD)" == "$IN_MANAGER_REF" ]] || {
             echo "::error::manager checkout does not match manager_ref"; exit 1; }
           if [[ "$IN_MANAGER_REF" != "$KSU_SUBMODULE_SHA" ]]; then
-            echo "::warning::manager_ref ($IN_MANAGER_REF) differs from the kernel submodule commit ($KSU_SUBMODULE_SHA); the UAPI guard will decide"
+            echo "::warning::manager_ref differs from the kernel submodule commit; the UAPI guard decides"
           fi
 
           MUS="$MANAGER_DIR/uapi/supercall.h"
           [[ -f "$MUS" ]] || { echo "::error::$MUS missing — cannot prove the manager UAPI"; exit 1; }
           MV="$(sed -nE 's/.*KERNEL_SU_UAPI_VERSION[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$MUS" | sed -n 1p)"
           [[ -n "$MV" ]] || { echo "::error::could not read KERNEL_SU_UAPI_VERSION from $MUS"; exit 1; }
-          echo "MANAGER_UAPI_VERSION=$MV" >> "$GITHUB_ENV"
-          echo "MANAGER_UAPI_FILE=$MUS" >> "$GITHUB_ENV"
+          {
+            echo "MANAGER_UAPI_VERSION=$MV"
+            echo "MANAGER_UAPI_FILE=$MUS"
+          } >> "$GITHUB_ENV"
 
-          # justfile: cross build --target aarch64-linux-android --release
-          command -v rustup >/dev/null || {
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal; }
+          command -v docker >/dev/null || { echo "::error::docker is required by cross"; exit 1; }
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          fi
           # shellcheck disable=SC1091
           source "$HOME/.cargo/env"
-          cargo install cross --locked
-          ( cd "$MANAGER_DIR" && cross build --target aarch64-linux-android --release )
+          rustup target add aarch64-linux-android
+          command -v cross >/dev/null || cargo install cross --locked
+          ( cd "$MANAGER_DIR" && cross build --target aarch64-linux-android --release ) \
+            2>&1 | tee "$LOG_DIR/ksud-build.log"
 
-          KS="$(ls "$MANAGER_DIR"/target/aarch64-linux-android/release/ksud)"
-          [[ -f "$KS" ]] || { echo "::error::ksud was not produced"; exit 1; }
+          KS="$MANAGER_DIR/target/aarch64-linux-android/release/ksud"
+          [[ -s "$KS" ]] || { echo "::error::ksud was not produced"; exit 1; }
           JL="$MANAGER_DIR/manager/app/src/main/jniLibs/arm64-v8a"
           mkdir -p "$JL"
           cp "$KS" "$JL/libksud.so"
+          echo "staged libksud.so"
 
       - name: Phase 12b — set up JDK and build the APK
         if: inputs.manager_source == 'build-from-source'
         run: |
           set -Eeuo pipefail
+          if [[ -z "${ANDROID_HOME:-}" && -z "${ANDROID_SDK_ROOT:-}" ]]; then
+            echo "::error::no Android SDK on the runner (ANDROID_HOME/ANDROID_SDK_ROOT unset)"; exit 1
+          fi
+          sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends openjdk-21-jdk-headless
           export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64"
           export PATH="$JAVA_HOME/bin:$PATH"
           java -version
           # justfile build_manager: cd manager && ./gradlew aDebug
-          ( cd "$MANAGER_DIR/manager" && chmod +x gradlew && ./gradlew --no-daemon aDebug )
-          APK="$(find "$MANAGER_DIR/manager/app/build/outputs/apk" -type f -name '*.apk' | sort | sed -n 1p)"
-          [[ -n "$APK" ]] || { echo "::error::Gradle produced no APK"; exit 1; }
-          PKG="$(sed -nE 's/^[[:space:]]*applicationId[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$MANAGER_DIR/manager/app/build.gradle.kts" | sed -n 1p)"
+          ( cd "$MANAGER_DIR/manager" && chmod +x gradlew && ./gradlew --no-daemon aDebug ) \
+            2>&1 | tee "$LOG_DIR/manager-gradle.log"
+          OUTDIR="$MANAGER_DIR/manager/app/build/outputs/apk"
+          [[ -d "$OUTDIR" ]] || { echo "::error::no Gradle APK output directory"; exit 1; }
+          APK="$(find "$OUTDIR" -type f -name '*.apk' | sort | sed -n 1p)"
+          [[ -n "$APK" && -s "$APK" ]] || { echo "::error::Gradle produced no APK"; exit 1; }
+          PKG="$(sed -nE 's/^[[:space:]]*applicationId[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
+                  "$MANAGER_DIR/manager/app/build.gradle.kts" 2>/dev/null | sed -n 1p || true)"
           [[ -n "$PKG" ]] || PKG="UNVERIFIED"
           {
             echo "MANAGER_APK_SOURCE_PATH=$APK"
@@ -707,9 +864,9 @@ jobs:
             echo "MANAGER_VERSION_NAME=UNVERIFIED"
             echo "MANAGER_PROVENANCE=built-from-source@${IN_MANAGER_REF}"
           } >> "$GITHUB_ENV"
-          echo "built $APK (package ${PKG})"
+          echo "built $APK (package $PKG)"
 
-      - name: Phase 12c — fetch the release APK
+      - name: Phase 12c — fetch and prove the release APK
         if: inputs.manager_source == 'download-release'
         run: |
           set -Eeuo pipefail
@@ -719,20 +876,26 @@ jobs:
           MAGIC="$(od -An -tx1 -N2 "$OUT" | tr -d ' \n')"
           [[ "$MAGIC" == "504b" ]] || { echo "::error::manager APK is not a ZIP container (magic $MAGIC)"; exit 1; }
 
-          # The release tag is the path segment after /releases/download/.
           URL_TAG="$(sed -nE 's#^.*/releases/download/([^/]+)/.*$#\1#p' <<<"$IN_MANAGER_APK_URL")"
-          [[ -n "$URL_TAG" ]] || { echo "::error::could not derive a release tag from manager_apk_url"; exit 1; }
+          [[ -n "$URL_TAG" ]] || { echo "::error::no release tag in manager_apk_url"; exit 1; }
           [[ "$URL_TAG" == "$IN_MANAGER_REF" ]] || {
             echo "::error::manager_apk_url tag '$URL_TAG' != manager_ref '$IN_MANAGER_REF'"; exit 1; }
 
-          # Prove the tag actually points at base_ref.
-          ( cd "$KERNEL_DIR" && git fetch --depth=1 origin "refs/tags/${URL_TAG}:refs/tags/${URL_TAG}" >/dev/null 2>&1 )
-          TAG_COMMIT="$(git -C "$KERNEL_DIR" rev-parse "refs/tags/${URL_TAG}^{commit}")"
+          # Prove the tag resolves to base_ref. Retry at full depth: a shallow
+          # fetch of an older annotated tag can be refused.
+          if ! git -C "$KERNEL_DIR" fetch --depth=1 origin "refs/tags/${URL_TAG}:refs/tags/${URL_TAG}" >/dev/null 2>&1; then
+            echo "shallow tag fetch failed; retrying unshallow"
+            git -C "$KERNEL_DIR" fetch --unshallow origin "refs/tags/${URL_TAG}:refs/tags/${URL_TAG}" >/dev/null 2>&1 \
+              || git -C "$KERNEL_DIR" fetch origin "refs/tags/${URL_TAG}:refs/tags/${URL_TAG}"
+          fi
+          if ! TAG_COMMIT="$(git -C "$KERNEL_DIR" rev-parse "refs/tags/${URL_TAG}^{commit}" 2>/dev/null)"; then
+            echo "::error::could not resolve tag $URL_TAG to a commit"; exit 1
+          fi
           [[ "$TAG_COMMIT" == "$IN_BASE_REF" ]] || {
             echo "::error::tag $URL_TAG resolves to $TAG_COMMIT, not base_ref $IN_BASE_REF"; exit 1; }
+          echo "tag $URL_TAG -> $TAG_COMMIT (matches base_ref)"
 
-          # The release attaches a manager whose build number must equal the kernel's.
-          KVER_FILE="$(grep -rlE '^#define[[:space:]]+KERNEL_SU_VERSION|KERNEL_SU_VERSION[[:space:]]+[0-9]+' "$KSU_DIR" 2>/dev/null | sed -n 1p || true)"
+          KVER_FILE="$(grep -rlE 'KERNEL_SU_VERSION[[:space:]]+[0-9]+' "$KSU_DIR" 2>/dev/null | sed -n 1p || true)"
           KVER=""
           if [[ -n "$KVER_FILE" ]]; then
             KVER="$(sed -nE 's/.*KERNEL_SU_VERSION[[:space:]]+([0-9]+).*/\1/p' "$KVER_FILE" | sed -n 1p)"
@@ -740,7 +903,7 @@ jobs:
           BASENAME="$(basename "$IN_MANAGER_APK_URL")"
           if [[ -n "$KVER" ]]; then
             [[ "$BASENAME" == *"$KVER"* ]] || {
-              echo "::error::manager asset '$BASENAME' does not carry the kernel build number $KVER"; exit 1; }
+              echo "::error::manager asset '$BASENAME' does not carry kernel build number $KVER"; exit 1; }
             echo "build-number match: $KVER"
           else
             echo "::warning::KERNEL_SU_VERSION not found in source; build-number match skipped (UNVERIFIED)"
@@ -753,10 +916,9 @@ jobs:
             echo "MANAGER_PROVENANCE=release-asset@${URL_TAG}"
           } >> "$GITHUB_ENV"
 
-      - name: Phase 12d — stage the manager APK and record it
+      - name: Phase 12d — stage the manager APK
         run: |
           set -Eeuo pipefail
-          mkdir -p "$ARTIFACT_DIR"
           APK_NAME="KernelSU-manager-${DEVICE}-${TOOLCHAIN_LABEL}.apk"
           cp "$MANAGER_APK_SOURCE_PATH" "$ARTIFACT_DIR/$APK_NAME"
           [[ -s "$ARTIFACT_DIR/$APK_NAME" ]] || { echo "::error::staged APK is empty"; exit 1; }
@@ -769,8 +931,8 @@ jobs:
           set -Eeuo pipefail
           : "${KERNEL_UAPI_VERSION:?kernel UAPI version not recorded}"
           : "${MANAGER_UAPI_VERSION:?manager UAPI version not recorded}"
-          echo "kernel UAPI : $KERNEL_UAPI_VERSION ($KERNEL_UAPI_FILE:$KERNEL_UAPI_SYMBOL)"
-          echo "manager UAPI: $MANAGER_UAPI_VERSION ($MANAGER_UAPI_FILE)"
+          echo "kernel UAPI : v$KERNEL_UAPI_VERSION ($KERNEL_UAPI_FILE:$KERNEL_UAPI_SYMBOL)"
+          echo "manager UAPI: v$MANAGER_UAPI_VERSION ($MANAGER_UAPI_FILE)"
           if [[ "$KERNEL_UAPI_VERSION" != "$MANAGER_UAPI_VERSION" ]]; then
             echo "::error::Kernel and manager UAPI versions could not be matched. Refusing to publish a potentially incompatible root stack."
             exit 1
@@ -784,66 +946,74 @@ jobs:
       - name: Phase 14a — prepare AnyKernel3
         run: |
           set -Eeuo pipefail
-          git clone --depth=1 "$ANYKERNEL_REPO" "$ANYKERNEL_DIR"
+          rm -rf "$ANYKERNEL_DIR"
+          git clone --depth=1 "$ANYKERNEL_REPO" "$ANYKERNEL_DIR" 2>&1 | tee "$LOG_DIR/anykernel-clone.log"
           rm -rf "$ANYKERNEL_DIR/.git" "$ANYKERNEL_DIR/modules" "$ANYKERNEL_DIR/patch" "$ANYKERNEL_DIR/ramdisk"
+          for f in anykernel.sh tools/ak3-core.sh META-INF/com/google/android/update-binary \
+                   META-INF/com/google/android/updater-script; do
+            [[ -f "$ANYKERNEL_DIR/$f" ]] || { echo "::error::AnyKernel3 is missing $f"; exit 1; }
+          done
           cp "$KERNEL_DIR/arch/arm64/boot/Image.gz" "$ANYKERNEL_DIR/Image.gz"
 
       - name: Phase 14b — locate the DTB
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
+          DST="$GITHUB_WORKSPACE/$ANYKERNEL_DIR/dtb"
           EXACT="$PWD/arch/arm64/boot/dts/exynos/exynos9810-${DEVICE}.dtb"
           if [[ -f "$EXACT" ]]; then
-            cp "$EXACT" "$GITHUB_WORKSPACE/$ANYKERNEL_DIR/dtb"
-            echo "DTB (exact): $(basename "$EXACT")"
-            echo "DTB_NOTE=exact match" >> "$GITHUB_ENV"
+            cp "$EXACT" "$DST"; NOTE="exact $(basename "$EXACT")"
           else
-            mapfile -t M < <(find arch/arm64/boot/dts -iname "*${DEVICE}*.dtb" | sort)
+            mapfile -t M < <(find arch/arm64/boot/dts -iname "*${DEVICE}*.dtb" 2>/dev/null | sort)
             [[ "${#M[@]}" -gt 0 ]] || { echo "::error::no DTB matches *${DEVICE}*.dtb"; exit 1; }
             if [[ "${#M[@]}" -eq 1 ]]; then
-              cp "${M[0]}" "$GITHUB_WORKSPACE/$ANYKERNEL_DIR/dtb"
-              echo "DTB (single): ${M[0]}"
-              echo "DTB_NOTE=single match" >> "$GITHUB_ENV"
+              cp "${M[0]}" "$DST"; NOTE="single $(basename "${M[0]}")"
             else
               printf '%s\n' "${M[@]}"
-              cat "${M[@]}" > "$GITHUB_WORKSPACE/$ANYKERNEL_DIR/dtb"
-              echo "DTB (concatenated ${#M[@]} matches — REQUIRES CONFIRMATION)"
-              echo "DTB_NOTE=concatenated ${#M[@]} matches (UNVERIFIED)" >> "$GITHUB_ENV"
+              cat "${M[@]}" > "$DST"
+              NOTE="concatenated ${#M[@]} matches (UNVERIFIED)"
             fi
           fi
-          [[ -s "$GITHUB_WORKSPACE/$ANYKERNEL_DIR/dtb" ]] || { echo "::error::dtb payload is empty"; exit 1; }
+          [[ -s "$DST" ]] || { echo "::error::dtb payload is empty"; exit 1; }
+          echo "DTB_NOTE=$NOTE" >> "$GITHUB_ENV"
+          echo "dtb: $NOTE"
 
       - name: Phase 14c — patch anykernel.sh
         run: |
           set -Eeuo pipefail
           AK="$ANYKERNEL_DIR/anykernel.sh"
-          [[ -f "$AK" ]] || { echo "::error::$AK missing"; exit 1; }
+          BRAND_SED="${IN_BRAND//&/\\&}"
           sed -i \
             -e "s|^kernel\.string=.*|kernel.string=Exynos9810 xxksu+SUSFS (Linux ${KERNEL_VERSION}) [${TOOLCHAIN_LABEL}]|" \
             -e "s|^device\.name1=.*|device.name1=${DEVICE}|" \
+            -e "s|^device\.name2=.*|device.name2=${DEVICE}|" \
+            -e "s|^device\.name3=.*|device.name3=${DEVICE}|" \
+            -e "s|^device\.name4=.*|device.name4=${DEVICE}|" \
+            -e "s|^device\.name5=.*|device.name5=${DEVICE}|" \
             -e "s|^block=.*|block=/dev/block/by-name/boot|" \
             -e "s|^is_slot_device=.*|is_slot_device=0|" \
             "$AK"
           grep -qE "^kernel\.string=Exynos9810" "$AK" || { echo "::error::kernel.string not patched"; exit 1; }
-          grep -qx "device.name1=${DEVICE}" "$AK" || { echo "::error::device.name1 not patched"; exit 1; }
+          for n in 1 2 3 4 5; do
+            grep -qx "device.name${n}=${DEVICE}" "$AK" || { echo "::error::device.name${n} not patched"; exit 1; }
+          done
           grep -qx 'block=/dev/block/by-name/boot' "$AK" || { echo "::error::block not patched"; exit 1; }
           grep -qx 'is_slot_device=0' "$AK" || { echo "::error::is_slot_device not patched"; exit 1; }
-          grep -nE '^(kernel\.string|device\.name1|block|is_slot_device)=' "$AK"
+          grep -nE '^(kernel\.string|device\.name[0-9]|block|is_slot_device)=' "$AK" | tee "$LOG_DIR/anykernel-identity.txt"
 
       # ── PHASE 15 — package ────────────────────────────────────────────────
       - name: Phase 15a — build the flashable ZIP
         run: |
           set -Eeuo pipefail
-          mkdir -p "$ARTIFACT_DIR"
-          STAMP="$(date -u +%Y%m%d-%H%M)"
-          ZIP="Exynos9810-${DEVICE}-xxksu-susfs-${TOOLCHAIN_LABEL}-${STAMP}.zip"
+          ZIP="${BUILD_TAG}.zip"
+          rm -f "$ARTIFACT_DIR/$ZIP"
           ( cd "$ANYKERNEL_DIR" && zip -r9 "$GITHUB_WORKSPACE/$ARTIFACT_DIR/$ZIP" . )
           [[ -s "$ARTIFACT_DIR/$ZIP" ]] || { echo "::error::ZIP not created or empty"; exit 1; }
+          LISTING="$(unzip -l "$ARTIFACT_DIR/$ZIP")"
           for entry in anykernel.sh Image.gz dtb \
                        META-INF/com/google/android/update-binary \
                        META-INF/com/google/android/updater-script; do
-            unzip -l "$ARTIFACT_DIR/$ZIP" | grep -qF " $entry" || {
-              echo "::error::ZIP is missing required entry $entry"; exit 1; }
+            grep -qF " ${entry}" <<<"$LISTING" || { echo "::error::ZIP is missing $entry"; exit 1; }
           done
           echo "KERNEL_ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
           echo "packaged $ZIP ($(stat -c%s "$ARTIFACT_DIR/$ZIP") bytes)"
@@ -872,11 +1042,11 @@ jobs:
             --arg device "$DEVICE" \
             --arg brand "$IN_BRAND" \
             --arg build_date "$IN_BUILD_DATE" \
+            --arg release "$KERNEL_RELEASE" \
             --arg hook "$HOOK_SYMBOL" \
             --arg bbr "$IN_ENABLE_BBR" \
             --arg cc "$DEFAULT_CC" \
             --arg sd "$IN_ENABLE_SCHED_DEBUG" \
-            --arg ss "$IN_ENABLE_SCHED_DEBUG" \
             --arg dropped "${DROPPED_SYMBOLS:-}" \
             --arg dtb "$DTB_NOTE" \
             '{
@@ -886,7 +1056,8 @@ jobs:
                 ksu_submodule_commit: $ksu_commit,
                 uapi_version: $kernel_uapi,
                 uapi_source: $kernel_uapi_src,
-                hook_method: $hook
+                hook_method: $hook,
+                release: $release
               },
               manager: {
                 source: $manager_source,
@@ -912,7 +1083,7 @@ jobs:
                 bbr_enabled: ($bbr == "true"),
                 default_tcp_congestion_control: $cc,
                 sched_debug_enabled: ($sd == "true"),
-                schedstats_enabled: ($ss == "true")
+                schedstats_enabled: ($sd == "true")
               }
             }' > "$ARTIFACT_DIR/manifest.json"
           jq -e . "$ARTIFACT_DIR/manifest.json" >/dev/null
@@ -921,12 +1092,20 @@ jobs:
           cat "$ARTIFACT_DIR/manifest.json"
           cat "$ARTIFACT_DIR/SHA256SUMS"
 
+      # ── artifacts first, so a release failure cannot lose them ────────────
+      - name: Upload kernel ZIP, manager APK, checksums and manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: exynos9810-${{ env.DEVICE }}-${{ env.TOOLCHAIN_LABEL }}-${{ github.run_id }}
+          path: ${{ env.ARTIFACT_DIR }}/**
+          if-no-files-found: error
+
       # ── PHASE 16 — optional release ───────────────────────────────────────
       - name: Phase 16 — draft prerelease
         if: inputs.do_release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.KERNEL_ZIP_NAME }}
+          tag_name: ${{ env.BUILD_TAG }}
           name: "Exynos9810 ${{ env.DEVICE }} xxksu+SUSFS (${{ env.TOOLCHAIN_LABEL }})"
           draft: true
           prerelease: true
@@ -940,17 +1119,18 @@ jobs:
             | Build date | `${{ inputs.build_date }}` |
             | Kernel commit | `${{ env.KERNEL_COMMIT }}` |
             | xxKSU commit | `${{ env.KSU_SUBMODULE_SHA }}` |
-            | UAPI version | `${{ env.KERNEL_UAPI_VERSION }}` |
-            | Manager APK | `${{ env.MANAGER_APK_NAME }}` (${{ env.MANAGER_PROVENANCE }}, version `${{ env.MANAGER_VERSION_NAME }}`) |
+            | UAPI version | `v${{ env.KERNEL_UAPI_VERSION }}` |
+            | Manager APK | `${{ env.MANAGER_APK_NAME }}` (${{ env.MANAGER_PROVENANCE }}) |
             | Root stack | xxksu + SUSFS |
+            | Hook method | `${{ env.HOOK_SYMBOL }}` |
+            | DTB | `${{ env.DTB_NOTE }}` |
+            | BBR | `${{ inputs.enable_bbr }}` |
 
             Android 17 compatibility here means building the modified Exynos 9810 vendor
             kernel for potential use with a compatible LineageOS 24 userspace. Runtime
             compatibility requires physical-device testing.
 
             ${{ inputs.enable_sched_debug == true && 'Scheduler debug and statistics add runtime overhead. This build is intended for diagnostics, not as a performance release.' || '' }}
-
-            BBR: `${{ inputs.enable_bbr }}` · hook method: `${{ env.HOOK_SYMBOL }}` · DTB: `${{ env.DTB_NOTE }}`
 
             Hashes and full provenance are in SHA256SUMS and manifest.json.
           files: |
@@ -959,15 +1139,6 @@ jobs:
             ${{ env.ARTIFACT_DIR }}/SHA256SUMS
             ${{ env.ARTIFACT_DIR }}/manifest.json
 
-      # ── artifacts and logs ────────────────────────────────────────────────
-      - name: Upload kernel ZIP, manager APK, checksums and manifest
-        uses: actions/upload-artifact@v4
-        with:
-          name: exynos9810-${{ env.DEVICE }}-${{ env.TOOLCHAIN_LABEL }}-${{ github.run_id }}
-          path: |
-            ${{ env.ARTIFACT_DIR }}/**
-          if-no-files-found: error
-
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -975,3 +1146,24 @@ jobs:
           name: exynos9810-logs-${{ github.run_id }}
           path: ${{ env.LOG_DIR }}/**
           if-no-files-found: warn
+
+# ============================================================================
+# UNVERIFIED — REQUIRES CONFIRMATION
+#   1. fs/Makefile SUSFS line, the three defconfig filenames, the DTB glob and
+#      block=/dev/block/by-name/boot were not re-read at f4e7971 in this pass.
+#      Phase 5b and 14b fail closed if any of them is wrong.
+#   2. DTB selection: an exact exynos9810-<device>.dtb wins, then a single
+#      match, then a sorted concatenation. That a concatenation is what the
+#      bootloader wants is unconfirmed; the manifest records which path ran.
+#   3. KERNEL_SU_VERSION location — grepped for; the download-release
+#      build-number check degrades to a warning when it is not found.
+#   4. Manager toolchain: JDK 21 is installed per the brief, build.gradle.kts
+#      was not read, and cross pulling its own NDK image is assumed. Phase 12b
+#      checks the runner's Android SDK but not the module's compileSdk.
+#   5. Manager package/versionCode are recorded as UNVERIFIED; nothing parses
+#      the APK.
+#   6. No toolchain was downloaded or executed while writing this file — the
+#      first CI run is the test. Neutron resolution depends on release bodies
+#      still containing "Clang Version: N." and fails closed if that changes.
+#   7. No Clang 22.0.2 option exists; aosp-clang-r596125 covers that slot.
+# ============================================================================
