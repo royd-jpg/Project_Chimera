@@ -14,8 +14,6 @@
 #      a git failure (PIPESTATUS).
 #   3. CONFIG_KALLSYMS=y added (KSU_HACK_ARM64_BRANCH_LINK depends on it and the
 #      base defconfig does not set it) + Kconfig diagnostics on failure.
-#      CONFIG_KERNEL_GZIP is intentionally not set: arm64 has no HAVE_KERNEL_GZIP
-#      and olddefconfig drops it.
 #   4. -fcommon / -fno-strict-aliasing added to KCFLAGS_EXTRA.
 #   5. CONFIG_DEBUG_FS is no longer forced off when sched debug is disabled.
 #   6. Manager: package-name and signing-certificate gate against the kernel's
@@ -140,19 +138,19 @@ on:
         description: "LOCALVERSION suffix, must start with '-'"
         required: true
         type: string
-        default: "-Chimera_Mk10"
+        default: "-Chimera_Mk10_REV01"
 
       build_user:
         description: "KBUILD_BUILD_USER"
         required: false
         type: string
-        default: "MTRXX"
+        default: "XEVOX01"
 
       build_host:
         description: "KBUILD_BUILD_HOST"
         required: false
         type: string
-        default: "CM10XNNNN"
+        default: "C10R1A17"
 
       build_version:
         description: "KBUILD_BUILD_VERSION"
@@ -164,7 +162,7 @@ on:
         description: "KBUILD_BUILD_TIMESTAMP"
         required: true
         type: string
-        default: "Sun Sep 13 14:21:50 CEST 2026"
+        default: "Sun Nov 29 02:44:28 UTC 2026"
 
       do_release:
         description: "Create a draft prerelease with all artifacts"
@@ -671,7 +669,7 @@ jobs:
           set -Eeuo pipefail
           # Symbols outside the KSU Kconfig, so they bypass the filter above.
           # Each is only appended when the main Kconfig actually defines it.
-          core_exists() { grep -rqE "^(menu)?config $1\$" Kconfig init/Kconfig security/Kconfig 2>/dev/null; }
+          core_exists() { grep -qE "^(menu)?config $1\$" init/Kconfig security/Kconfig security/selinux/Kconfig 2>/dev/null; }
           add() { if core_exists "$1"; then printf '%s\n' "$2" >> "$FRAGMENT"; else echo "not in main Kconfig, skipped: $1"; fi; }
 
           add SECURITY              "CONFIG_SECURITY=y"
