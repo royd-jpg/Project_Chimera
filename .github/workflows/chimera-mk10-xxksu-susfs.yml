@@ -934,20 +934,45 @@ jobs:
 
       - name: Phase 12d - download the matching manager APK
         if: inputs.manager_source == 'download-release'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
           OUT="$LOG_DIR/manager-download.apk"
           curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 300 -o "$OUT" "$IN_MANAGER_APK_URL"
           [[ -s "$OUT" ]] || { echo "::error::manager APK download failed or empty"; exit 1; }
           echo "downloaded $(stat -c%s "$OUT") bytes, sha256 $(sha256sum "$OUT" | cut -d' ' -f1)"
-          # Prove the UAPI from the same xxKSU ref the APK is supposed to match.
-          UAPI_URL="https://raw.githubusercontent.com/${KSU_REPO}/${IN_MANAGER_REF}/uapi/supercall.h"
+          # manager_ref names a KERNEL release tag (or commit), not an xxKSU ref.
+          # Resolve its commit, read the KernelSU gitlink, then read the UAPI
+          # constant from that exact xxKSU commit.
+          if [[ "$IN_MANAGER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            REL_COMMIT="$IN_MANAGER_REF"
+          else
+            REFS="$(git ls-remote "https://github.com/${KERNEL_REPO}.git" "refs/tags/${IN_MANAGER_REF}" "refs/tags/${IN_MANAGER_REF}^{}")"
+            REL_COMMIT="$(awk '$2 ~ /\^\{\}$/ {print $1}' <<<"$REFS" | sed -n 1p)"
+            [[ -n "$REL_COMMIT" ]] || REL_COMMIT="$(awk '{print $1}' <<<"$REFS" | sed -n 1p)"
+          fi
+          [[ "$REL_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve manager_ref '$IN_MANAGER_REF' in ${KERNEL_REPO}"; exit 1; }
+          echo "manager_ref $IN_MANAGER_REF -> kernel commit $REL_COMMIT"
+
+          TREE_JSON="$LOG_DIR/manager-release-tree.json"
+          curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 120 \
+            -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+            -o "$TREE_JSON" "https://api.github.com/repos/${KERNEL_REPO}/git/trees/${REL_COMMIT}"
+          REL_KSU_SHA="$(jq -r '.tree[] | select(.path == "KernelSU" and .type == "commit") | .sha' "$TREE_JSON" | sed -n 1p)"
+          [[ "$REL_KSU_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no KernelSU gitlink at ${REL_COMMIT}"; exit 1; }
+          echo "release xxKSU commit: $REL_KSU_SHA"
+          if [[ "$REL_KSU_SHA" != "$KSU_SUBMODULE_SHA" ]]; then
+            echo "::warning::release xxKSU $REL_KSU_SHA differs from the kernel's $KSU_SUBMODULE_SHA; the UAPI guard decides"
+          fi
+
+          UAPI_URL="https://raw.githubusercontent.com/${KSU_REPO}/${REL_KSU_SHA}/uapi/supercall.h"
           UAPI_TMP="$LOG_DIR/manager-supercall.h"
           curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 120 -o "$UAPI_TMP" "$UAPI_URL"
           MV="$(sed -nE 's/.*KERNEL_SU_UAPI_VERSION[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$UAPI_TMP" | sed -n 1p)"
           [[ -n "$MV" ]] || { echo "::error::could not read KERNEL_SU_UAPI_VERSION from $UAPI_URL"; exit 1; }
           if [[ -n "$IN_MANAGER_UAPI" && "$MV" != "$IN_MANAGER_UAPI" ]]; then
-            echo "::error::manager_uapi_version=$IN_MANAGER_UAPI but ${IN_MANAGER_REF} declares UAPI v$MV"
+            echo "::error::manager_uapi_version=$IN_MANAGER_UAPI but ${REL_KSU_SHA} declares UAPI v$MV"
             exit 1
           fi
           {
