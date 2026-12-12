@@ -1,1462 +1,977 @@
 # ============================================================================
-# CHIMERA MK10 — xxksu + SUSFS v2.3.0 build
-# Samsung Exynos 9810 (star2lte), Linux 4.9.337, LineageOS 24 / Android 17
-# Derived from chimera-mk9-merge-build.yml — step order/names kept so the two
-# files diff cleanly.
+# Exynos9810 AnyKernel Build (xxksu + SUSFS)
+# Samsung Exynos 9810 · Linux 4.9.337 · ARM64 · non-GKI · LineageOS 24 / Android 17
 #
-# WHAT THIS BUILDS
-#   Flashable AnyKernel3 zip (+ Image, dtb.img, manifest.json, SHA256SUMS) from
-#   gavdoc38's xxksu + SUSFS base with the Chimera overlay applied.
+# SOURCE FACTS — verified against the repository before writing this file
+#   * v3.5.0 is an annotated tag: 36ad98e5d1e6ec47a907fe600b33bb59f917dcd7
+#     -> commit f4e79714900ceadda9744800dfd33020b1bcd01f  (base_ref default)
+#   * .gitmodules maps KernelSU -> https://github.com/gavdoc38/KernelSU.git
+#     submodule gitlink at that commit: 47530bdd4a3ae8500bb1f0d4604f8371bffe6a87
+#   * second submodule fgetpriority 03c384d81c602457d7b49b32adc93d7ccafae41f
+#     (built-in fgetpriority, added in v3.5.0) — must be checked out too.
+#   * UAPI version lives in KernelSU/uapi/supercall.h as
+#         static const __u32 KERNEL_SU_UAPI_VERSION = 6;
+#     with a changelog comment block up to "6: add KSU_IOCTL_LOOKUP_SYMBOLS
+#     and KSU_GET_INFO_FLAG_PREINIT". This is UAPI v6.
+#   * KernelSU/kernel/Kconfig: KSU_HACK_ARM64_BRANCH_LINK default y,
+#     KSU_TAMPER_SYSCALL_TABLE default n and
+#     "depends on !KSU_TAMPER_SYSCALL_TABLE" on BRANCH_LINK.
+#     => BRANCH_LINK is the correct hook method; syscall-table must be off.
+#   * KernelSU/kernel/Kconfig has NO KSU_FEATURE_SULOG symbol. SULOG is a
+#     runtime feature id (KSU_FEATURE_SULOG = 2 in uapi/feature.h). The
+#     fragment filter drops it and records that.
+#   * Manager build (KernelSU/justfile): cross build --target
+#     aarch64-linux-android --release, copy the artifact to
+#     manager/app/src/main/jniLibs/arm64-v8a/libksud.so, then
+#     cd manager && ./gradlew aDebug. assembleRelease is NOT used.
+#   * v3.5.0 attaches KernelSU_v3.3.1-57_32738-release.apk — xxKSU build
+#     32738, the same build the kernel reports. v3.4.0 moved the driver to
+#     UAPI v6; v3.3.0 and earlier are v5, v3.1.0/v3.0.0 are v4.
 #
-# TWO-REPO LAYOUT (nothing is copied between the trees)
-#   kernel/           gavdoc38/android_kernel_samsung_exynos9810 @ base_ref
-#                     (pinned SHA), KernelSU submodule @ ksu_commit. Compiled.
-#   chimera_overlay/  royd-jpg/Project_Chimera @ chimera_ref (pinned SHA),
-#                     SPARSE checkout of /patches/ and /chimera-*.cfg only
-#                     (every Project_Chimera branch is a full ~61k-file kernel
-#                     tree). Supplies patches/apply_chimera_overlay_patches.sh,
-#                     patches/0001-mfd-madera-core-...patch,
-#                     chimera-xxksu-susfs.cfg, chimera-device-specific.cfg.
-#   The overlay script runs with cwd = kernel/ and edits it in place. Kconfig
-#   fragments are merged from comment-stripped copies in logs/fragments/.
+# FAIL-CLOSED CONTRACT
+#   Nothing here asserts that the result boots or that root works. Every
+#   requirement in the brief is a hard gate; the UAPI guard refuses to publish
+#   unless the kernel and manager versions are proven equal from source.
 #
-# KEY DIFFERENCES FROM MK9 (KernelSU-Next -> xxksu)
-#   * KernelSU submodule is gavdoc38/KernelSU.git (xxksu), a different codebase.
-#   * xxksu hooks itself at runtime (device_initcall(kernelsu_init); sys_call_table
-#     rewrite via CONFIG_KSU_TAMPER_SYSCALL_TABLE; LSM head rewrite via
-#     CONFIG_KSU_LSM_SECURITY_HOOKS). No manual call sites -> Mk9 steps 7/7b/8/9
-#     and 14 are gone. MANUAL_HOOK / KPROBES_HOOK do not exist in xxksu.
-#   * xxksu is ONE translation unit (kernel/ksu.c #includes hook/*.c): a static
-#     function with a single caller is inlined and has no symbol.
-#
-# SOURCE FACTS CHECKED WHEN WRITING (git clone of both branches + CI run
-# 35862553362 for base d6c6d8b)
-#   * Project_Chimera@lineage-24.0-xxksu3-susfs2 = gavdoc38 d6c6d8b + 4 commits;
-#     it has NO patches/ and NO chimera-device-specific.cfg.
-#   * Project_Chimera@lineage-23.2-ksun3-susfs2 carries patches/, the device cfg
-#     and a byte-identical chimera-xxksu-susfs.cfg. All 9 overlay sections
-#     applied to d6c6d8b in CI and every marker check passed.
-#   * The overlay script's only $GITHUB_WORKSPACE use is the madera patch path;
-#     the overlay step scopes that variable to chimera_overlay/ (guarded below).
-#
-# OVERLAY REF STATUS — ACTION REQUIRED (not fixable from this file)
-#   chimera_ref defaults to the tip of lineage-23.2-ksun3-susfs2 (immutable SHA),
-#   the only ref verified to contain all four overlay files. To move to the 24.0
-#   branch:
-#       git checkout lineage-24.0-xxksu3-susfs2
-#       git checkout origin/lineage-23.2-ksun3-susfs2 -- patches chimera-device-specific.cfg
-#       git commit -m "Add Chimera overlay patches + device cfg" && git push
-#   A branch SHA that also carries this workflow moves on every workflow edit;
-#   a dedicated overlay tag/branch is a steadier pin.
-#
-# CHANGELOG — Mk10 (xxksu + SUSFS) vs Mk9 (KernelSU-Next)
-#   Base / source
-#     + Base: gavdoc38 lineage-24.0-xxksu3-susfs2 (xxksu + SUSFS v2.3.0 in-tree);
-#       KernelSU submodule pinned via ksu_commit, re-pinned in CI if it differs.
-#     + Two-repo layout (kernel/ + sparse chimera_overlay/); chimera_ref must be
-#       a 40-hex SHA.
-#     + "Detect base branch-tip drift" step (log/warning only; never moves base_ref).
-#   xxksu hook handling
-#     - Removed Mk9 manual-hook steps 7/7b/8/9 and hook-mode normalisation (14).
-#     + "Verify xxksu build-system wiring" (Kconfig/Makefile sources, .gitmodules
-#       URL, drivers/kernelsu symlink, device_initcall(kernelsu_init)).
-#   Kconfig
-#     + Fragments: chimera-xxksu-susfs.cfg + chimera-device-specific.cfg.
-#     + Fragments comment-stripped before merge_config.sh (comments naming
-#       CONFIG_* symbols were appended to .config as redefinitions).
-#     + Every CONFIG_KSU* symbol a fragment sets must exist in the pinned xxksu
-#       Kconfig; KernelSU-Next symbols fail the build.
-#     + Post-olddefconfig drift report (logs/fragment-drift.log, warning-only).
-#   Guards
-#     + Guard pass (2026-09-27): SUSFS_SUS_MOUNT, TRY_UMOUNT, SPOOF_UNAME,
-#       SPOOF_CMDLINE_OR_BOOTCONFIG, HIDE_KSU_SUSFS_SYMBOLS, OPEN_REDIRECT,
-#       SUS_MEMFD promoted from warn-only drift to build-FATAL.
-#     + CONFIG_KSU_SUSFS_ENABLE_LOG=y is FATAL when do_release=true, else warning.
-#     ~ vmlinux guard rewritten: ksu_lsm_hook_init is inlined at -O2 (run
-#       35862553362 failed on it). Fatal: kernelsu_init, susfs_is_inode_sus_path,
-#       ksu_task_fix_setuid. Warn-only (UNVERIFIED): ksu_inode_rename,
-#       ksu_bprm_committing_creds, ksu_syscall_table_restore.
-#     + "Verify Chimera overlay markers" step (passing in the CI run above).
-#   Toolchains
-#     + aosp23 (r614150, user-supplied URL, UNVERIFIED), llvm22, neutron24,
-#       weebx (SHA-256 pinned).   - proton removed (unmaintained since 2021-05-22).
-#     + android.googlesource.com fetched with single-connection curl + backoff
-#       (aria2 multi-connection hit HTTP 503; root cause UNVERIFIED).
-#   Inputs / identity
-#     + brand, build_user, build_date = choice + "Other" (custom_* fields);
-#       "-c10x[git7]" -> "-c10x" + first 7 hex of base_ref; ROM prefix stripped
-#       from build_date.
-#   Packaging
-#     + AnyKernel3 ZIP with generated identity-aware anykernel.sh; Image,
-#       dtb.img (concatenated star2lte DTBs), manifest.json, SHA256SUMS, logs.
-#   Tightening pass
-#     ~ Inputs routed through env (no ${{ }} inside shell source); input charset
-#       checks (brand, build_user/host, numeric build_version).
-#     ~ manifest.json built with jq (no hand-written JSON); SIGPIPE-safe
-#       `sed -n 1p` instead of `head -1` under pipefail; job timeout 180 min.
-#     ~ Strings placed in anykernel.sh are stripped of single quotes.
-#     - Dropped the "xxksu v3.3.0" label (version of the pinned commit not
-#       confirmed here); dropped unused tc-resolve output.
-#
-# UNVERIFIED — REQUIRES CONFIRMATION
-#   * JingMatrix zygote-injection demo scan (2026-09-27, one device sample):
-#     "Soinfo block gaps" (native-integrity) is a bionic linker ledger
-#     inconsistency from a userspace dlopen()/dlclose() in the target process.
-#     xxksu has no Zygisk-class Kconfig symbol, so this build does not do that;
-#     most likely a separately installed module. NOT fixable from this YML.
-#     The same scan flagged 4 hidden-mount gaps (/system/etc/hosts, /system/etc,
-#     /system/fonts, /product/overlay) and shared:1 vs master:1 propagation.
-#     The Guard pass can only fail if a SUSFS symbol did not survive olddefconfig;
-#     it cannot prove the runtime mount-hide list is complete (that is
-#     chimera-device-specific.cfg / KSU manager configuration).
-#   * Warn-only guard symbols were chosen from source (address-taken statics),
-#     not observed in a built vmlinux.
-#   * Whether the toolchain matrix meets any LOS24 / Android 17 minimum compiler
-#     requirement (no star2lte BoardConfig or AOSP Clang pin to diff against).
-#   * device.name* / supported.versions / BLOCK in anykernel.sh (copied from Mk9;
-#     not re-verified against the star2lte boot layout).
-#   * dtb.img is a raw `cat` of the star2lte DTBs and is shipped to AK3 as `dtb`;
-#     that this layout is what the star2lte bootloader/AK3 expects is unconfirmed.
-#   * CI log shows two "LLVM ERROR: IO failure on output stream: Broken pipe"
-#     lines during the kernel build; the build continued, source not investigated.
-#   * aosp23: archive URL supplied by the user; android.googlesource.com was
-#     unreachable from the sandbox maintaining this file. NOT checked: download
-#     and extract, a findable bin/ dir, that it reports Clang 23.0.1, binutils
-#     prefixes vs CROSS_COMPILE. No TC_SHA256 pinned. First CI run is the test.
-#   * Boot, root function and detection resistance are untested on-device.
+# UNVERIFIED — REQUIRES CONFIRMATION (see end of file for the full list)
+#   * fs/Makefile line, defconfig filenames, DTB glob and boot block path were
+#     NOT re-read at f4e7971 in this pass; the workflow checks them and fails.
 # ============================================================================
 
-name: Chimera Mk10 — xxksu + SUSFS
+name: Exynos9810 AnyKernel Build (xxksu + SUSFS)
 
 on:
   workflow_dispatch:
     inputs:
-      profile:
-        description: "Build profile: cm9 (runtime SUSFS spoof) or cm9e (compile-time identity)"
-        required: true
-        type: choice
-        options: [cm9, cm9e]
-        default: cm9
-
-      toolchain:
-        description: "Toolchain (weebx = Clang 20.0.0git snapshot frozen 2024-12-06; aosp23 = r614150, user-supplied URL, UNVERIFIED; proton removed). Whether the matrix meets an LOS24/A17 compiler minimum is UNVERIFIED."
-        required: true
-        type: choice
-        options: [llvm22, llvm21, llvm20, aosp23, aosp22, aosp21, aosp20, aosp19, neutron19, neutron23, neutron24, zyc_stable, weebx]
-        default: llvm22
-
-      dry_run:
-        description: "Validate only — skip build and package"
-        required: false
-        type: boolean
-        default: false
-
-      do_release:
-        description: "Create a GitHub Release after successful build"
-        required: false
-        type: boolean
-        default: false
-
-      force_repatch:
-        description: "Force re-apply Chimera overlay patches even if markers present (exported as FORCE_REPATCH for the overlay script)"
-        required: false
-        type: boolean
-        default: false
-
-      chimera_repo:
-        description: "Chimera overlay repo (owner/repo) — sparse-checked-out to chimera_overlay/"
-        required: false
-        type: string
-        default: "royd-jpg/Project_Chimera"
-
-      chimera_ref:
-        description: "Chimera overlay ref: full 40-hex SHA only. Default = tip of lineage-23.2-ksun3-susfs2 (only ref verified to carry patches/, the xxksu cfg AND the device cfg — see header)."
-        required: false
-        type: string
-        default: "0b73f89888824c3be2e55ec1c65e3803b05590db"
-
-      base_repo:
-        description: "xxksu + SUSFS integration base (owner/repo)"
-        required: false
-        type: string
-        default: "gavdoc38/android_kernel_samsung_exynos9810"
-
-      base_ref:
-        description: "Base ref: full 40-hex SHA only. Default = tip of gavdoc38 lineage-24.0-xxksu3-susfs2 (4140f60, verified with git ls-remote)."
-        required: false
-        type: string
-        default: "4140f60361c1196ea8d500c265fb171d4627e15c"
-
-      ksu_commit:
-        description: "xxksu (gavdoc38/KernelSU.git) exact commit SHA — a DIFFERENT fork from KernelSU-Next. Bump together with base_ref."
-        required: false
-        type: string
-        default: "f7d5ee64d3591b9158129774814d0629707dc7ac"
-
-      base_branch_hint:
-        description: "Branch compared against base_ref for drift logging ONLY — never used as the checkout ref"
-        required: false
-        type: string
-        default: "lineage-24.0-xxksu3-susfs2"
-
-      susfs_note:
-        description: "Provenance note only — SUSFS v2.3.0 is vendored in the base tree (fs/susfs.c, include/linux/susfs.h)"
-        required: false
-        type: string
-        default: "vendored in base branch lineage-24.0-xxksu3-susfs2"
-
-      brand:
-        description: "LOCALVERSION suffix (must start with '-'). '-c10x[git7]' = '-c10x' + first 7 hex of base_ref. 'Other' uses custom_brand."
+      defconfig:
+        description: "Target defconfig (one device per run)"
         required: true
         type: choice
         options:
-          - "-Chimera_Mk10"
-          - "-24463729"
-          - "-c10x[git7]"
-          - "Other"
-        default: "-Chimera_Mk10"
-      custom_brand:
-        description: "Custom brand — only if brand=Other (must start with '-')"
+          - exynos9810-star2lte_defconfig
+          - exynos9810-starlte_defconfig
+          - exynos9810-crownlte_defconfig
+        default: exynos9810-star2lte_defconfig
+
+      toolchain:
+        description: "Toolchain"
+        required: true
+        type: choice
+        options:
+          - clang-20
+          - aosp-clang-r596125
+          - neutron19
+          - neutron20
+          - neutron21
+          - neutron22
+          - neutron23
+          - custom
+        default: clang-20
+
+      custom_toolchain_url:
+        description: "Toolchain archive URL — required only when toolchain=custom"
         required: false
         type: string
 
-      build_user:
-        description: "KBUILD_BUILD_USER. 'Other' uses custom_build_user."
+      enable_bbr:
+        description: "Enable TCP BBR and set it as the default congestion control"
+        required: false
+        type: boolean
+        default: true
+
+      enable_sched_debug:
+        description: "Enable CONFIG_SCHED_DEBUG, CONFIG_SCHEDSTATS and CONFIG_DEBUG_FS"
+        required: false
+        type: boolean
+        default: false
+
+      base_ref:
+        description: "Full 40-hex kernel commit — default is v3.5.0 (f4e7971, UAPI v6)"
+        required: true
+        type: string
+        default: "f4e79714900ceadda9744800dfd33020b1bcd01f"
+
+      manager_source:
+        description: "Manager: build from the pinned xxKSU commit, or download the matching release APK"
         required: true
         type: choice
-        options: ["MTRXX", "EVOXV", "EVOXG", "DRPFST", "HLCYN", "LOS", "GA", "RC0", "Other"]
-        default: "Other"
-      custom_build_user:
-        description: "Custom build user — only if build_user=Other"
+        options:
+          - build-from-source
+          - download-release
+        default: build-from-source
+
+      manager_ref:
+        description: "build-from-source: xxKSU commit SHA (default = kernel submodule). download-release: release tag (default = v3.5.0)."
+        required: true
+        type: string
+        default: "47530bdd4a3ae8500bb1f0d4604f8371bffe6a87"
+
+      manager_apk_url:
+        description: "Exact APK asset URL — required only when manager_source=download-release"
         required: false
         type: string
+
+      brand:
+        description: "LOCALVERSION suffix, must start with '-'"
+        required: true
+        type: string
+        default: "-Chimera_Mk10"
+
+      build_user:
+        description: "KBUILD_BUILD_USER"
+        required: false
+        type: string
+        default: "MTRXX"
 
       build_host:
         description: "KBUILD_BUILD_HOST"
         required: false
         type: string
-        default: "AegisDevLabs"
+        default: "CM10XNNNN"
 
       build_version:
-        description: "KBUILD_BUILD_VERSION (#N token, numeric)"
+        description: "KBUILD_BUILD_VERSION"
         required: false
         type: string
         default: "1"
 
       build_date:
-        description: "KBUILD_BUILD_TIMESTAMP — ROM label is for reference only and is stripped. 'Other' uses custom_build_date."
+        description: "KBUILD_BUILD_TIMESTAMP"
         required: true
-        type: choice
-        options:
-          - "MTRXX: Wed Aug 19 03:26:19 UTC 2026"
-          - "LOS232: Sat Sep 12 23:46:37 CEST 2026"
-          - "LOS24: Fri Sep 25 23:58:24 CEST 2026"
-          - "EVOXV: Tue Aug 11 10:23:04 UTC 2026"
-          - "EVOXGMS: Tue Aug 11 13:18:57 UTC 2026"
-          - "HLCYN: Tue Aug 18 13:16:25 UTC 2026"
-          - "DRPFST: Tue Aug 11 07:06:26 UTC 2026"
-          - "EVOX18: Tue Sep 22 01:04:29 UTC 2026"
-          - "Other"
-        default: "LOS24: Fri Sep 25 23:58:24 CEST 2026"
-      custom_build_date:
-        description: "Custom build timestamp — only if build_date=Other (no ROM prefix)"
-        required: false
         type: string
+        default: "Sun Sep 13 14:21:50 CEST 2026"
+
+      do_release:
+        description: "Create a draft prerelease with all artifacts"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 concurrency:
-  group: chimera-mk10-${{ inputs.profile }}-${{ inputs.toolchain }}-${{ inputs.base_ref }}
+  group: exynos9810-anykernel-${{ inputs.defconfig }}-${{ inputs.toolchain }}-${{ inputs.brand }}
   cancel-in-progress: false
 
 env:
-  CHIMERA_REPO: "https://github.com/${{ inputs.chimera_repo }}.git"
-  CHIMERA_REF: ${{ inputs.chimera_ref }}
-  OVERLAY_DIR: "chimera_overlay"
-  ABS_OVERLAY: ${{ github.workspace }}/chimera_overlay
-
+  KERNEL_REPO: "gavdoc38/android_kernel_samsung_exynos9810"
+  KSU_REPO: "gavdoc38/KernelSU"
   KERNEL_DIR: "kernel"
-  OUT_DIR: "kernel-out"
-  LOG_DIR: "logs"
+  KSU_DIR: "kernel/KernelSU"
+  MANAGER_DIR: "manager_src"
   ANYKERNEL_DIR: "anykernel3"
   ANYKERNEL_REPO: "https://github.com/osm0sis/AnyKernel3.git"
-  DEFCONFIG: "arch/arm64/configs/exynos9810-star2lte_defconfig"
-  CCACHE_MAXSIZE: "3G"
-
+  LOG_DIR: "logs"
+  ARTIFACT_DIR: "artifacts"
+  TC_DIR: "/opt/toolchain"
   KERNEL_VERSION: "4.9.337"
-  KERNEL_NAME: "Chimera Mk10"
-  KERNEL_DEVICE: "star2lte"
-  KERNEL_PLATFORM: "Exynos 9810"
+  RELEASE_TAG_DEFAULT: "v3.5.0"
 
-  # Inputs are routed through env so they are never interpolated into shell source.
-  PROFILE: ${{ inputs.profile }}
-  TOOLCHAIN: ${{ inputs.toolchain }}
-  BASE_REPO: ${{ inputs.base_repo }}
+  IN_DEFCONFIG: ${{ inputs.defconfig }}
+  IN_TOOLCHAIN: ${{ inputs.toolchain }}
+  IN_CUSTOM_TC_URL: ${{ inputs.custom_toolchain_url }}
+  IN_ENABLE_BBR: ${{ inputs.enable_bbr }}
+  IN_ENABLE_SCHED_DEBUG: ${{ inputs.enable_sched_debug }}
   IN_BASE_REF: ${{ inputs.base_ref }}
-  IN_KSU_COMMIT: ${{ inputs.ksu_commit }}
-  IN_CHIMERA_REPO: ${{ inputs.chimera_repo }}
-  IN_BRANCH_HINT: ${{ inputs.base_branch_hint }}
+  IN_MANAGER_SOURCE: ${{ inputs.manager_source }}
+  IN_MANAGER_REF: ${{ inputs.manager_ref }}
+  IN_MANAGER_APK_URL: ${{ inputs.manager_apk_url }}
   IN_BRAND: ${{ inputs.brand }}
-  IN_CUSTOM_BRAND: ${{ inputs.custom_brand }}
   IN_BUILD_USER: ${{ inputs.build_user }}
-  IN_CUSTOM_BUILD_USER: ${{ inputs.custom_build_user }}
   IN_BUILD_HOST: ${{ inputs.build_host }}
   IN_BUILD_VERSION: ${{ inputs.build_version }}
   IN_BUILD_DATE: ${{ inputs.build_date }}
-  IN_CUSTOM_BUILD_DATE: ${{ inputs.custom_build_date }}
   IN_DO_RELEASE: ${{ inputs.do_release }}
-
-  # Kept from Mk9 for the external overlay script, which may read them
-  # (UNVERIFIED — this workflow itself does not use them).
-  FORCE_REPATCH: ${{ inputs.force_repatch }}
-  IDENTITY_ENGINE_ACTIVE: ${{ inputs.profile == 'cm9e' }}
-  BRAND_DEFAULT: "-Chimera_Mk10"
-  BUILD_USER_DEFAULT: "GA"
-  BUILD_HOST_DEFAULT: "CM10XNNNN"
-  BUILD_VERSION_DEFAULT: "1"
-  KBUILD_BUILD_TIMESTAMP_DEFAULT: "Mon 1 Jan 00:00:00 UTC 2026"
-
-  # Shared make variables for the config steps (the build step adds ccache etc.).
-  MK_COMMON: "ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip"
-
-  CHIMERA_KCFLAGS: -O2 -fcommon -fno-strict-aliasing -Wno-error -Wno-error=unused-but-set-global -Wno-unknown-warning-option -fuse-ld=lld
-  CHIMERA_KBUILD_LDFLAGS: "-fuse-ld=lld"
 
 jobs:
   build:
-    name: Chimera Mk10 xxksu+SUSFS Build — ${{ inputs.profile }} / ${{ inputs.toolchain }}
+    name: Build — ${{ inputs.defconfig }} / ${{ inputs.toolchain }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-
     defaults:
       run:
         shell: bash
 
     steps:
 
-      # ── 0a. Validate inputs ───────────────────────────────────────────────
-      - name: Validate workflow inputs
+      # ── PHASE 1 — validate inputs ─────────────────────────────────────────
+      - name: Phase 1 — validate workflow inputs
         run: |
           set -Eeuo pipefail
           FAIL=0
-          bad() { echo "FATAL: $*" >&2; FAIL=1; }
-          sha() { [[ "$2" =~ ^[0-9a-f]{40}$ ]] || bad "$1 must be a full 40-hex commit SHA, got '$2'"; }
+          bad() { echo "::error::$*"; FAIL=1; }
 
-          case "$PROFILE" in cm9|cm9e) : ;; *) bad "profile must be 'cm9' or 'cm9e', got '$PROFILE'" ;; esac
-          case "$TOOLCHAIN" in
-            llvm22|llvm21|llvm20|aosp23|aosp22|aosp21|aosp20|aosp19|neutron19|neutron23|neutron24|zyc_stable|weebx) : ;;
-            *) bad "unsupported toolchain '$TOOLCHAIN'" ;;
+          [[ "$IN_BASE_REF" =~ ^[0-9a-f]{40}$ ]] || bad "base_ref must be a full 40-hex SHA, got '$IN_BASE_REF'"
+
+          case "$IN_DEFCONFIG" in
+            exynos9810-star2lte_defconfig|exynos9810-starlte_defconfig|exynos9810-crownlte_defconfig) : ;;
+            *) bad "defconfig must be one of the three known exynos9810 defconfigs, got '$IN_DEFCONFIG'" ;;
           esac
-          sha base_ref   "$IN_BASE_REF"
-          sha ksu_commit "$IN_KSU_COMMIT"
-          sha chimera_ref "$CHIMERA_REF"
-          repo_re='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
-          [[ "$IN_CHIMERA_REPO" =~ $repo_re ]] || bad "chimera_repo must be 'owner/repo', got '$IN_CHIMERA_REPO'"
-          [[ "$BASE_REPO"       =~ $repo_re ]] || bad "base_repo must be 'owner/repo', got '$BASE_REPO'"
-          [[ "$IN_BUILD_VERSION" =~ ^[0-9]+$ ]] || bad "build_version must be numeric, got '$IN_BUILD_VERSION'"
-          [[ "$IN_BUILD_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || bad "build_host must match [A-Za-z0-9._-]+, got '$IN_BUILD_HOST'"
+
+          case "$IN_TOOLCHAIN" in
+            clang-20|aosp-clang-r596125|neutron19|neutron20|neutron21|neutron22|neutron23|custom) : ;;
+            *) bad "unsupported toolchain '$IN_TOOLCHAIN'" ;;
+          esac
+
+          [[ "${IN_BRAND:0:1}" == "-" ]] || bad "brand must start with '-', got '$IN_BRAND'"
           [[ -n "$IN_BUILD_DATE" ]] || bad "build_date must not be empty"
-          # brand: dash-prefix and charset are checked after Other/git7 resolution.
-          [[ "$FAIL" -eq 0 ]] || exit 1
-          echo "PASS: all workflow_dispatch inputs valid"
 
-      # ── 0a2. Coalesce Other/dropdown inputs into final values ─────────────
-      - name: Resolve build identity inputs (choice + Other + ROM-prefix strip)
+          [[ "$IN_TOOLCHAIN" != "custom" || -n "$IN_CUSTOM_TC_URL" ]] || \
+            bad "custom_toolchain_url is required when toolchain=custom"
+          [[ -n "$IN_MANAGER_REF" ]] || bad "manager_ref must not be empty"
+          [[ "$IN_MANAGER_SOURCE" != "download-release" || -n "$IN_MANAGER_APK_URL" ]] || \
+            bad "manager_apk_url is required when manager_source=download-release"
+          [[ "$IN_MANAGER_SOURCE" != "download-release" || "$IN_MANAGER_APK_URL" =~ ^https:// ]] || \
+            bad "manager_apk_url must be an absolute https URL"
+
+          [[ "$FAIL" -eq 0 ]] || { echo "Phase 1 failed; see the errors above."; exit 1; }
+          echo "PASS: inputs valid"
+
+      - name: Phase 1b — derive device name and toolchain label
         run: |
           set -Eeuo pipefail
-          if [[ "$IN_BRAND" == "Other" ]]; then
-            FINAL_BRAND="$IN_CUSTOM_BRAND"
-          elif [[ "$IN_BRAND" == "-c10x[git7]" ]]; then
-            FINAL_BRAND="-c10x${IN_BASE_REF:0:7}"
-          else
-            FINAL_BRAND="$IN_BRAND"
-          fi
-          brand_re='^-[][A-Za-z0-9._+@~=,:#%-]+$'
-          [[ "$FINAL_BRAND" =~ $brand_re ]] || {
-            echo "FATAL: resolved brand '$FINAL_BRAND' must start with '-' and use only [A-Za-z0-9._+@~=,:#%[]-]" >&2
-            exit 1
-          }
-
-          if [[ "$IN_BUILD_USER" == "Other" ]]; then FINAL_BUILD_USER="$IN_CUSTOM_BUILD_USER"; else FINAL_BUILD_USER="$IN_BUILD_USER"; fi
-          [[ "$FINAL_BUILD_USER" =~ ^[A-Za-z0-9._-]+$ ]] || {
-            echo "FATAL: build user '$FINAL_BUILD_USER' must match [A-Za-z0-9._-]+ (empty custom_build_user?)" >&2
-            exit 1
-          }
-
-          if [[ "$IN_BUILD_DATE" == "Other" ]]; then
-            FINAL_BUILD_DATE="$IN_CUSTOM_BUILD_DATE"
-          else
-            FINAL_BUILD_DATE="${IN_BUILD_DATE#*: }"
-          fi
-          [[ -n "$FINAL_BUILD_DATE" && "$FINAL_BUILD_DATE" != *$'\n'* ]] || {
-            echo "FATAL: build date resolved empty or multi-line — 'Other' with an empty custom_build_date?" >&2
-            exit 1
-          }
-          if ! date -d "$FINAL_BUILD_DATE" >/dev/null 2>&1; then
-            echo "::warning::GNU date cannot parse '$FINAL_BUILD_DATE'; the kernel falls back to the raw string"
-          fi
+          DEVICE="${IN_DEFCONFIG#exynos9810-}"
+          DEVICE="${DEVICE%_defconfig}"
+          case "$DEVICE" in
+            star2lte|starlte|crownlte) : ;;
+            *) echo "::error::could not derive a device name from '$IN_DEFCONFIG' (got '$DEVICE')"; exit 1 ;;
+          esac
           {
-            echo "FINAL_BRAND=$FINAL_BRAND"
-            echo "FINAL_BUILD_USER=$FINAL_BUILD_USER"
-            echo "FINAL_BUILD_HOST=$IN_BUILD_HOST"
-            echo "FINAL_BUILD_VERSION=$IN_BUILD_VERSION"
-            echo "FINAL_BUILD_DATE=$FINAL_BUILD_DATE"
+            echo "DEVICE=$DEVICE"
+            echo "TOOLCHAIN_LABEL=$IN_TOOLCHAIN"
+            echo "DEFCONFIG=$IN_DEFCONFIG"
           } >> "$GITHUB_ENV"
-          echo "brand=$FINAL_BRAND user=$FINAL_BUILD_USER host=$IN_BUILD_HOST version=$IN_BUILD_VERSION date=$FINAL_BUILD_DATE"
+          echo "device=$DEVICE toolchain=$IN_TOOLCHAIN defconfig=$IN_DEFCONFIG"
 
-      # ── 0b. Clean workspace ───────────────────────────────────────────────
-      - name: Clean workspace (prevent cross-run contamination)
-        run: |
-          set -Eeuo pipefail
-          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-          echo "Workspace clean: $(find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 | wc -l) entries remain"
-
-      # ── 1. Host dependencies ──────────────────────────────────────────────
-      - name: Install build dependencies
+      # ── PHASE 2 — dependencies ────────────────────────────────────────────
+      - name: Phase 2 — install build dependencies
         run: |
           set -Eeuo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            aria2 bc bison build-essential ccache curl flex git jq \
-            libelf-dev libssl-dev lz4 lzop python3 rsync zstd cpio pahole zip
-
-      # ── 2. Checkout Chimera overlay (sparse) → chimera_overlay/ ───────────
-      - name: Checkout Chimera overlay (sparse — patches/ + chimera-*.cfg)
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.chimera_repo }}
-          ref: ${{ inputs.chimera_ref }}
-          path: ${{ env.OVERLAY_DIR }}
-          fetch-depth: 1
-          sparse-checkout: |
-            /patches/
-            /chimera-*.cfg
-          sparse-checkout-cone-mode: false
-          clean: false
-
-      - name: Validate checked-out Chimera overlay revision
-        working-directory: ${{ env.OVERLAY_DIR }}
-        run: |
-          set -Eeuo pipefail
-          ACTUAL_SHA="$(git rev-parse HEAD)"
-          echo "Overlay repo: $CHIMERA_REPO"
-          echo "Pinned:       $CHIMERA_REF"
-          echo "Checked out:  $ACTUAL_SHA"
-          [[ "$ACTUAL_SHA" == "$CHIMERA_REF" ]] || {
-            echo "FATAL: overlay commit '$ACTUAL_SHA' != pinned chimera_ref '$CHIMERA_REF'" >&2
-            exit 1
-          }
-          echo "CHIMERA_SHA=$ACTUAL_SHA" >> "$GITHUB_ENV"
-
-      - name: Verify required overlay files (two-repo layout)
-        run: |
-          set -Eeuo pipefail
-          MISSING=0
-          for f in \
-            patches/apply_chimera_overlay_patches.sh \
-            patches/0001-mfd-madera-core-settle-delay-after-reset-release.patch \
-            chimera-xxksu-susfs.cfg \
-            chimera-device-specific.cfg; do
-            if [[ -f "$ABS_OVERLAY/$f" ]]; then
-              echo "OK: $OVERLAY_DIR/$f"
-            else
-              echo "FATAL: required overlay file missing: $OVERLAY_DIR/$f" >&2
-              MISSING=1
-            fi
+            bc bison build-essential ccache cpio curl flex git jq \
+            libelf-dev libssl-dev lz4 lzop python3 rsync unzip zip zstd wget \
+            binutils-aarch64-linux-gnu
+          for t in bc bison ccache cpio curl flex git jq lz4 lzop python3 rsync \
+                   unzip zip zstd wget aarch64-linux-gnu-ld; do
+            command -v "$t" >/dev/null || { echo "::error::missing dependency after install: $t"; exit 1; }
           done
-          if [[ "$MISSING" -ne 0 ]]; then
-            echo "Files present in the sparse overlay checkout of ${CHIMERA_REPO} @ ${CHIMERA_REF}:" >&2
-            ( cd "$ABS_OVERLAY" && find . -path ./.git -prune -o -type f -print | sort ) >&2 || true
-            echo "Pass a chimera_ref that carries the overlay files, or commit them to that branch (see header)." >&2
-            exit 1
-          fi
-          SCRIPT="$ABS_OVERLAY/patches/apply_chimera_overlay_patches.sh"
-          chmod +x "$SCRIPT"
-          # The overlay step scopes GITHUB_WORKSPACE to chimera_overlay/ for this
-          # script, which is only correct while its sole use is "$GITHUB_WORKSPACE/patches/...".
-          BAD="$(grep -n 'GITHUB_WORKSPACE' "$SCRIPT" | grep -v 'GITHUB_WORKSPACE/patches/' || true)"
-          if [[ -n "$BAD" ]]; then
-            echo "FATAL: $SCRIPT references GITHUB_WORKSPACE outside patches/ — review its layout assumptions:" >&2
-            echo "$BAD" >&2
-            exit 1
-          fi
-          echo "PASS: overlay files present; GITHUB_WORKSPACE use is patches/-only"
+          echo "PASS: dependencies installed"
 
-      # ── 3. Checkout gavdoc38 xxksu+SUSFS base → kernel/ ───────────────────
-      - name: Checkout gavdoc38 base (xxksu + SUSFS v2.3.0 integration)
+      # ── PHASE 3 — toolchain ───────────────────────────────────────────────
+      - name: Phase 3a — resolve toolchain source
+        run: |
+          set -Eeuo pipefail
+          FMT="tar.xz"
+          case "$IN_TOOLCHAIN" in
+            clang-20)
+              URL="https://mirrors.edge.kernel.org/pub/tools/llvm/files/llvm-20.1.8-x86_64.tar.xz"
+              FMT="tar.xz" ;;
+            aosp-clang-r596125)
+              URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/mirror-goog-main-llvm-toolchain-source/clang-r596125.tar.gz"
+              FMT="tar.gz" ;;
+            neutron19|neutron20|neutron21|neutron22|neutron23)
+              MAJOR="${IN_TOOLCHAIN#neutron}"
+              echo "Resolving latest Neutron release declaring Clang Version: ${MAJOR}."
+              RELEASES="$(curl -fsSL --retry 5 --retry-delay 5 \
+                'https://api.github.com/repos/Neutron-Toolchains/clang-build-catalogue/releases?per_page=100')" || {
+                  echo "::error::GitHub API release listing failed"; exit 1; }
+              TAG="$(printf '%s' "$RELEASES" | jq -r --arg p "Clang Version: ${MAJOR}." '
+                [ .[]
+                  | select(.draft == false)
+                  | select((.body // "") | contains($p))
+                  | select(.tag_name != null and .tag_name != "")
+                ] | sort_by(.published_at) | last | .tag_name // empty')"
+              [[ -n "$TAG" ]] || {
+                echo "::error::no Neutron release body contains 'Clang Version: ${MAJOR}.'"; exit 1; }
+              URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/${TAG}/neutron-clang-${TAG}.tar.zst"
+              FMT="tar.zst"
+              echo "Neutron ${MAJOR} -> tag $TAG" ;;
+            custom)
+              URL="$IN_CUSTOM_TC_URL"
+              FMT="auto" ;;
+            *) echo "::error::unhandled toolchain '$IN_TOOLCHAIN'"; exit 1 ;;
+          esac
+          {
+            echo "TC_URL=$URL"
+            echo "TC_FMT=$FMT"
+          } >> "$GITHUB_ENV"
+          echo "toolchain_url=$URL"
+          echo "toolchain_format=$FMT"
+
+      - name: Phase 3b — download and extract toolchain
+        run: |
+          set -Eeuo pipefail
+          ARCHIVE="/tmp/toolchain.archive"
+          rm -rf "$TC_DIR"
+          sudo mkdir -p "$TC_DIR"
+          sudo chown "$(id -u):$(id -g)" "$TC_DIR"
+          HOST="$(printf '%s' "$TC_URL" | sed -E 's#^[a-z]+://([^/]+)/.*#\1#')"
+          if [[ "$HOST" == "android.googlesource.com" ]]; then
+            for attempt in $(seq 1 8); do
+              if curl -fL --connect-timeout 30 --max-time 600 -o "$ARCHIVE" "$TC_URL"; then break; fi
+              echo "attempt $attempt/8 failed; backing off $((attempt * 10))s" >&2
+              rm -f "$ARCHIVE"; sleep $((attempt * 10))
+            done
+          else
+            curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 900 -o "$ARCHIVE" "$TC_URL"
+          fi
+          [[ -s "$ARCHIVE" ]] || { echo "::error::toolchain download failed or empty ($HOST)"; exit 1; }
+          case "$TC_FMT" in
+            tar.xz)  tar -C "$TC_DIR" --strip-components=1 -xJf "$ARCHIVE" ;;
+            tar.gz)  tar -C "$TC_DIR" --strip-components=1 -axf "$ARCHIVE" ;;
+            tar.zst) tar -C "$TC_DIR" --strip-components=1 --zstd -xf "$ARCHIVE" ;;
+            auto)    tar -C "$TC_DIR" --strip-components=1 -axf "$ARCHIVE" ;;
+            *) echo "::error::unknown archive format '$TC_FMT'"; exit 1 ;;
+          esac
+          echo "extracted $(find "$TC_DIR" -type f | wc -l) file(s)"
+
+      - name: Phase 3c — locate clang, expose it, verify
+        run: |
+          set -Eeuo pipefail
+          CLANG_BIN="$(find "$TC_DIR" -type f -name clang -perm -u+x | sort | sed -n 1p)"
+          [[ -n "$CLANG_BIN" ]] || {
+            echo "::error::no clang binary found under $TC_DIR"; exit 1; }
+          BIN_DIR="$(dirname "$CLANG_BIN")"
+          echo "clang: $CLANG_BIN"
+          chmod +x "$BIN_DIR"/* 2>/dev/null || true
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          export PATH="$BIN_DIR:$PATH"
+          clang --version
+          ld.lld --version
+          aarch64-linux-gnu-ld --version | sed -n 1p
+          for b in ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip; do
+            command -v "$b" >/dev/null || { echo "::error::toolchain lacks $b"; exit 1; }
+          done
+          {
+            echo "CLANG_VERSION=$(clang --version | sed -n 1p)"
+            echo "TC_BIN_DIR=$BIN_DIR"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$LOG_DIR"
+          clang --version > "$LOG_DIR/toolchain.txt"
+          ld.lld --version >> "$LOG_DIR/toolchain.txt"
+
+      # ── PHASE 4 — checkout ────────────────────────────────────────────────
+      - name: Phase 4 — check out the kernel at base_ref
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.base_repo }}
+          repository: gavdoc38/android_kernel_samsung_exynos9810
           ref: ${{ inputs.base_ref }}
-          path: ${{ env.KERNEL_DIR }}
+          path: kernel
           fetch-depth: 1
           submodules: recursive
-          clean: false
+          clean: true
 
-      # ── 3b. Base branch-tip drift (log only) ──────────────────────────────
-      - name: Detect base branch-tip drift
+      # ── PHASE 5 — verify source ───────────────────────────────────────────
+      - name: Phase 5 — verify kernel source shape
+        working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
-          TIP="$(git ls-remote "https://github.com/${BASE_REPO}.git" "refs/heads/${IN_BRANCH_HINT}" | cut -f1 || true)"
-          echo "Pinned base_ref:           $IN_BASE_REF"
-          echo "Live tip of ${IN_BRANCH_HINT}: ${TIP:-<lookup failed>}"
-          if [[ -z "$TIP" ]]; then
-            echo "WARN: could not resolve live branch tip (non-fatal)"
-          elif [[ "$TIP" != "$IN_BASE_REF" ]]; then
-            echo "::warning::base_ref ($IN_BASE_REF) has drifted from the live tip of $IN_BRANCH_HINT ($TIP). The pin is NOT auto-advanced; re-run the source audit (build wiring + hook symbols) before repinning — this branch is young and may still be moving."
+          FAIL=0
+          chk() { if eval "$2"; then echo "OK:    $1"; else echo "::error::$1"; FAIL=1; fi; }
+
+          HEAD="$(git rev-parse HEAD)"
+          [[ "$HEAD" == "$IN_BASE_REF" ]] || { echo "::error::HEAD $HEAD != base_ref $IN_BASE_REF"; FAIL=1; }
+
+          chk "defconfig arch/arm64/configs/${DEFCONFIG} exists" "[[ -f 'arch/arm64/configs/${DEFCONFIG}' ]]"
+          chk "drivers/kernelsu exists"                       "[[ -e drivers/kernelsu ]]"
+          chk "fs/susfs.c exists"                             "[[ -f fs/susfs.c ]]"
+          chk "drivers/Makefile wires CONFIG_KSU"             "grep -qE 'obj-\\\$\(CONFIG_KSU\) \+= kernelsu/' drivers/Makefile"
+          chk "fs/Makefile wires CONFIG_KSU_SUSFS"            "grep -qE 'obj-\\\$\(CONFIG_KSU_SUSFS\) \+= susfs.o' fs/Makefile"
+
+          [[ "$FAIL" -eq 0 ]] || exit 1
+
+          KSU_URL="$(git config -f .gitmodules --get submodule.KernelSU.url || true)"
+          KSU_SHA="$(git submodule status KernelSU 2>/dev/null | awk '{print $1}' | tr -d '+-' || true)"
+          [[ -n "$KSU_URL" ]] || { echo "::error::no submodule.KernelSU.url in .gitmodules"; exit 1; }
+          [[ -n "$KSU_SHA" ]] || { echo "::error::could not read the KernelSU submodule commit"; exit 1; }
+          {
+            echo "KERNEL_COMMIT=$HEAD"
+            echo "KSU_SUBMODULE_URL=$KSU_URL"
+            echo "KSU_SUBMODULE_SHA=$KSU_SHA"
+          } >> "$GITHUB_ENV"
+          echo "kernel commit: $HEAD"
+          echo "xxKSU submodule: $KSU_URL @ $KSU_SHA"
+
+      - name: Phase 5b — populate every submodule
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -Eeuo pipefail
+          git submodule sync --recursive
+          git submodule update --init --recursive --depth 1
+          for sm in KernelSU fgetpriority; do
+            [[ -e "$sm" ]] || { echo "::error::submodule '$sm' not populated"; exit 1; }
+            echo "OK: $sm @ $(git -C "$sm" rev-parse HEAD)"
+          done
+
+      # ── PHASE 6 — UAPI from source ────────────────────────────────────────
+      - name: Phase 6 — identify the kernel UAPI version from source
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$LOG_DIR"
+          mapfile -t HITS < <(grep -rInE \
+            'KERNEL_SU_UAPI_VERSION|KSU_UAPI_VERSION|UAPI_VERSION|uapi_version' \
+            "$KSU_DIR" --include='*.h' --include='*.c' 2>/dev/null || true)
+          printf '%s\n' "${HITS[@]}" > "$LOG_DIR/uapi-scan.txt" || true
+          printf '%s\n' "${HITS[@]}"
+
+          FILE=""; SYM=""; VAL=""
+          for line in "${HITS[@]}"; do
+            if [[ "$line" =~ ^([^:]+):([0-9]+):.*(KERNEL_SU_UAPI_VERSION|KSU_UAPI_VERSION|UAPI_VERSION)[[:space:]]*=[[:space:]]*([0-9]+) ]]; then
+              FILE="${BASH_REMATCH[1]}"; SYM="${BASH_REMATCH[3]}"; VAL="${BASH_REMATCH[4]}"
+              break
+            fi
+          done
+          if [[ -z "$VAL" ]]; then
+            echo "::error::UNVERIFIED — REQUIRES CONFIRMATION: could not identify a UAPI version constant in $KSU_DIR"
+            exit 1
+          fi
+          echo "UAPI $VAL from $FILE ($SYM)"
+          case "$VAL" in
+            4|5|6) : ;;
+            *) echo "::error::unexpected UAPI value $VAL"; exit 1 ;;
+          esac
+          {
+            echo "KERNEL_UAPI_FILE=$FILE"
+            echo "KERNEL_UAPI_SYMBOL=$SYM"
+            echo "KERNEL_UAPI_VERSION=$VAL"
+          } >> "$GITHUB_ENV"
+
+      # ── PHASE 7 — configure ───────────────────────────────────────────────
+      - name: Phase 7a — inspect the real hook-method Kconfig
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -Eeuo pipefail
+          KC="$KSU_DIR/kernel/Kconfig"
+          [[ -f "$KC" ]] || { echo "::error::$KC missing"; exit 1; }
+          for s in KSU_HACK_ARM64_BRANCH_LINK KSU_TAMPER_SYSCALL_TABLE KSU_LSM_SECURITY_HOOKS; do
+            grep -qE "^config ${s}\$" "$KC" || { echo "::error::config $s absent from $KC"; exit 1; }
+          done
+          if grep -A3 '^config KSU_HACK_ARM64_BRANCH_LINK$' "$KC" | grep -q 'depends on !KSU_TAMPER_SYSCALL_TABLE'; then
+            echo "HOOK=BRANCH_LINK (Kconfig forbids syscall-table alongside it)"
+            echo "HOOK_SYMBOL=CONFIG_KSU_HACK_ARM64_BRANCH_LINK" >> "$GITHUB_ENV"
+            echo "HOOK_OFF=CONFIG_KSU_TAMPER_SYSCALL_TABLE" >> "$GITHUB_ENV"
+          elif grep -A3 '^config KSU_TAMPER_SYSCALL_TABLE$' "$KC" | grep -q 'depends on !KSU_HACK_ARM64_BRANCH_LINK'; then
+            echo "HOOK=SYSCALL_TABLE"
+            echo "HOOK_SYMBOL=CONFIG_KSU_TAMPER_SYSCALL_TABLE" >> "$GITHUB_ENV"
+            echo "HOOK_OFF=CONFIG_KSU_HACK_ARM64_BRANCH_LINK" >> "$GITHUB_ENV"
           else
-            echo "OK: base_ref matches the live branch tip"
+            echo "::error::cannot prove which hook method this commit expects — inspect $KC"
+            exit 1
           fi
 
-      # ── 3c. Clone AnyKernel3 ──────────────────────────────────────────────
-      - name: Clone AnyKernel3
-        if: ${{ inputs.dry_run != true }}
+      - name: Phase 7b — mrproper and base defconfig
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -Eeuo pipefail
+          make ARCH=arm64 mrproper
+          make ARCH=arm64 "$DEFCONFIG" 2>&1 | tee "$LOG_DIR/defconfig.log"
+          [[ -f .config ]] || { echo "::error::defconfig produced no .config"; exit 1; }
+
+      - name: Phase 7c — build and filter the config fragment
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -Eeuo pipefail
+          RAW="/tmp/exynos9810.fragment.raw"
+          OUT="/tmp/exynos9810.fragment"
+          {
+            echo "CONFIG_KSU=y"
+            echo "${HOOK_SYMBOL}=y"
+            echo "# ${HOOK_OFF} is not set"
+            echo "CONFIG_KSU_LSM_SECURITY_HOOKS=y"
+            echo "CONFIG_KSU_SUSFS=y"
+            echo "CONFIG_KSU_SUSFS_SUS_PATH=y"
+            echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
+            echo "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
+            echo "CONFIG_KSU_SUSFS_TRY_UMOUNT=y"
+            echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
+            echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y"
+            echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
+            echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
+            echo "CONFIG_KSU_SUSFS_SUS_MAP=y"
+            echo "CONFIG_KSU_SUSFS_SUS_MEMFD=y"
+            echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
+            echo "CONFIG_KSU_FEATURE_SULOG=y"
+            echo "CONFIG_KSU_FEATURE_ADBROOT=y"
+          } > "$RAW"
+
+          KCS=("$KSU_DIR/kernel/Kconfig" "$KSU_DIR"/kernel/Kconfig.*)
+          exists() { grep -qhE "^(menu)?config $1\$" "${KCS[@]}" 2>/dev/null; }
+
+          : > "$OUT"
+          DROPPED=()
+          while IFS= read -r line; do
+            sym="$(sed -E 's/^# (CONFIG_[A-Za-z0-9_]+) is not set$/\1/; s/^(CONFIG_[A-Za-z0-9_]+)=.*/\1/' <<<"$line")"
+            if exists "${sym#CONFIG_}"; then
+              echo "$line" >> "$OUT"
+            else
+              DROPPED+=("$sym")
+              echo "not in this Kconfig, dropped: $sym"
+            fi
+          done < "$RAW"
+
+          # Core symbols must survive.
+          for s in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_LSM_SECURITY_HOOKS "$HOOK_SYMBOL"; do
+            grep -qx "${s}=y" "$OUT" || { echo "::error::required symbol $s was dropped"; exit 1; }
+          done
+          if grep -qx 'CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' "$OUT" && grep -qx 'CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y' "$OUT"; then
+            echo "::error::both hook methods enabled at once"
+            exit 1
+          fi
+          printf '%s\n' "${DROPPED[@]}" > "$LOG_DIR/fragment-dropped.txt" || true
+          {
+            echo "DROPPED_SYMBOLS=$( ((${#DROPPED[@]})) && printf '%s ' "${DROPPED[@]}" || true)"
+          } >> "$GITHUB_ENV"
+          cat "$OUT"
+
+      # ── PHASE 8 / 9 — BBR and scheduler debug ─────────────────────────────
+      - name: Phase 8 — append BBR settings
+        run: |
+          set -Eeuo pipefail
+          F="/tmp/exynos9810.fragment"
+          if [[ "$IN_ENABLE_BBR" == "true" ]]; then
+            cat >> "$F" <<'EOF'
+          CONFIG_TCP_CONG_ADVANCED=y
+          CONFIG_TCP_CONG_BBR=y
+          CONFIG_DEFAULT_BBR=y
+          CONFIG_DEFAULT_TCP_CONG="bbr"
+          CONFIG_NET_SCH_FQ=y
+          EOF
+            echo "BBR: requested"
+          else
+            cat >> "$F" <<'EOF'
+          # CONFIG_TCP_CONG_BBR is not set
+          # CONFIG_DEFAULT_BBR is not set
+          CONFIG_DEFAULT_TCP_CONG="cubic"
+          EOF
+            echo "BBR: disabled"
+          fi
+          cat "$F"
+
+      - name: Phase 9 — append scheduler debug settings
+        run: |
+          set -Eeuo pipefail
+          F="/tmp/exynos9810.fragment"
+          if [[ "$IN_ENABLE_SCHED_DEBUG" == "true" ]]; then
+            cat >> "$F" <<'EOF'
+          CONFIG_SCHED_DEBUG=y
+          CONFIG_SCHEDSTATS=y
+          CONFIG_DEBUG_FS=y
+          EOF
+            echo "scheduler debug: requested"
+          else
+            cat >> "$F" <<'EOF'
+          # CONFIG_SCHED_DEBUG is not set
+          # CONFIG_SCHEDSTATS is not set
+          # CONFIG_DEBUG_FS is not set
+          EOF
+            echo "scheduler debug: disabled"
+          fi
+
+      # ── PHASE 10 — merge and verify the final .config ─────────────────────
+      - name: Phase 10a — merge fragment and olddefconfig
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -Eeuo pipefail
+          ./scripts/kconfig/merge_config.sh -m -O . .config /tmp/exynos9810.fragment 2>&1 | tee "$LOG_DIR/merge-config.log"
+          make ARCH=arm64 olddefconfig 2>&1 | tee -a "$LOG_DIR/merge-config.log"
+          cp .config "$LOG_DIR/final.config"
+          grep -E '^CONFIG_(KSU|TCP_CONG|DEFAULT_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|SCHED_DEBUG|SCHEDSTATS|DEBUG_FS)' .config \
+            | tee "$LOG_DIR/config-relevant.txt" || true
+
+      - name: Phase 10b — fail closed on the merged config
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -Eeuo pipefail
+          CFG=".config"
+          FAIL=0
+          want_on()  { grep -qx "$1=y" "$CFG" || { echo "::error::required $1=y is missing from the final .config"; FAIL=1; }; }
+          want_off() { grep -qx "# $1 is not set" "$CFG" || grep -qx "$1=n" "$CFG" \
+                         || { echo "::error::$1 must not be enabled"; FAIL=1; }; }
+
+          want_on CONFIG_KSU
+          want_on CONFIG_KSU_SUSFS
+          want_on "$HOOK_SYMBOL"
+          want_off "$HOOK_OFF"
+          grep -qx 'CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' "$CFG" && grep -qx 'CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y' "$CFG" \
+            && { echo "::error::both hook methods enabled"; FAIL=1; }
+
+          if [[ "$IN_ENABLE_BBR" == "true" ]]; then
+            want_on CONFIG_TCP_CONG_ADVANCED
+            want_on CONFIG_TCP_CONG_BBR
+            want_on CONFIG_DEFAULT_BBR
+            want_on CONFIG_NET_SCH_FQ
+            grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG" \
+              || { echo "::error::CONFIG_DEFAULT_TCP_CONG is not \"bbr\""; FAIL=1; }
+          else
+            want_off CONFIG_TCP_CONG_BBR
+            want_off CONFIG_DEFAULT_BBR
+            grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG" \
+              && { echo "::error::DEFAULT_TCP_CONG is bbr although enable_bbr=false"; FAIL=1; }
+          fi
+
+          if [[ "$IN_ENABLE_SCHED_DEBUG" == "true" ]]; then
+            want_on CONFIG_SCHED_DEBUG
+            want_on CONFIG_SCHEDSTATS
+            want_on CONFIG_DEBUG_FS
+          else
+            want_off CONFIG_SCHED_DEBUG
+            want_off CONFIG_SCHEDSTATS
+            want_off CONFIG_DEBUG_FS
+          fi
+
+          [[ "$FAIL" -eq 0 ]] || exit 1
+          echo "PASS: final .config satisfies every requirement"
+
+      # ── PHASE 11 — build ──────────────────────────────────────────────────
+      - name: Phase 11a — build SELinux headers
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: make ARCH=arm64 -j"$(nproc)" security/selinux/ 2>&1 | tee "$LOG_DIR/selinux-headers.log"
+
+      - name: Phase 11b — build Image.gz and dtbs
+        working-directory: ${{ env.KERNEL_DIR }}
+        env:
+          KBUILD_BUILD_USER: ${{ inputs.build_user }}
+          KBUILD_BUILD_HOST: ${{ inputs.build_host }}
+          KBUILD_BUILD_VERSION: ${{ inputs.build_version }}
+          KBUILD_BUILD_TIMESTAMP: ${{ inputs.build_date }}
+        run: |
+          set -Eeuo pipefail
+          make ARCH=arm64 LOCALVERSION="${IN_BRAND}" -j"$(nproc)" Image.gz dtbs 2>&1 | tee "$LOG_DIR/build.log"
+
+      - name: Phase 11c — verify Image.gz
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -Eeuo pipefail
+          IMG="arch/arm64/boot/Image.gz"
+          [[ -s "$IMG" ]] || { echo "::error::$IMG is missing or empty"; exit 1; }
+          MAGIC="$(od -An -tx1 -N2 "$IMG" | tr -d ' \n')"
+          [[ "$MAGIC" == "1f8b" ]] || { echo "::error::$IMG gzip magic is '$MAGIC', expected '1f8b'"; exit 1; }
+          echo "OK: $IMG $(stat -c%s "$IMG") bytes, magic 1f8b"
+
+      # ── PHASE 12 — manager ────────────────────────────────────────────────
+      - name: Phase 12a — build the manager from source
+        if: inputs.manager_source == 'build-from-source'
+        run: |
+          set -Eeuo pipefail
+          [[ "$IN_MANAGER_REF" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::manager_ref must be a full 40-hex SHA when building from source, got '$IN_MANAGER_REF'"; exit 1; }
+          git clone --no-checkout "https://github.com/${KSU_REPO}.git" "$MANAGER_DIR"
+          git -C "$MANAGER_DIR" checkout --detach "$IN_MANAGER_REF"
+          [[ "$(git -C "$MANAGER_DIR" rev-parse HEAD)" == "$IN_MANAGER_REF" ]] || {
+            echo "::error::manager checkout does not match manager_ref"; exit 1; }
+          if [[ "$IN_MANAGER_REF" != "$KSU_SUBMODULE_SHA" ]]; then
+            echo "::warning::manager_ref ($IN_MANAGER_REF) differs from the kernel submodule commit ($KSU_SUBMODULE_SHA); the UAPI guard will decide"
+          fi
+
+          MUS="$MANAGER_DIR/uapi/supercall.h"
+          [[ -f "$MUS" ]] || { echo "::error::$MUS missing — cannot prove the manager UAPI"; exit 1; }
+          MV="$(sed -nE 's/.*KERNEL_SU_UAPI_VERSION[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$MUS" | sed -n 1p)"
+          [[ -n "$MV" ]] || { echo "::error::could not read KERNEL_SU_UAPI_VERSION from $MUS"; exit 1; }
+          echo "MANAGER_UAPI_VERSION=$MV" >> "$GITHUB_ENV"
+          echo "MANAGER_UAPI_FILE=$MUS" >> "$GITHUB_ENV"
+
+          # justfile: cross build --target aarch64-linux-android --release
+          command -v rustup >/dev/null || {
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal; }
+          # shellcheck disable=SC1091
+          source "$HOME/.cargo/env"
+          cargo install cross --locked
+          ( cd "$MANAGER_DIR" && cross build --target aarch64-linux-android --release )
+
+          KS="$(ls "$MANAGER_DIR"/target/aarch64-linux-android/release/ksud)"
+          [[ -f "$KS" ]] || { echo "::error::ksud was not produced"; exit 1; }
+          JL="$MANAGER_DIR/manager/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JL"
+          cp "$KS" "$JL/libksud.so"
+
+      - name: Phase 12b — set up JDK and build the APK
+        if: inputs.manager_source == 'build-from-source'
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get install -y --no-install-recommends openjdk-21-jdk-headless
+          export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          # justfile build_manager: cd manager && ./gradlew aDebug
+          ( cd "$MANAGER_DIR/manager" && chmod +x gradlew && ./gradlew --no-daemon aDebug )
+          APK="$(find "$MANAGER_DIR/manager/app/build/outputs/apk" -type f -name '*.apk' | sort | sed -n 1p)"
+          [[ -n "$APK" ]] || { echo "::error::Gradle produced no APK"; exit 1; }
+          PKG="$(sed -nE 's/^[[:space:]]*applicationId[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$MANAGER_DIR/manager/app/build.gradle.kts" | sed -n 1p)"
+          [[ -n "$PKG" ]] || PKG="UNVERIFIED"
+          {
+            echo "MANAGER_APK_SOURCE_PATH=$APK"
+            echo "MANAGER_PACKAGE=$PKG"
+            echo "MANAGER_VERSION_CODE=UNVERIFIED"
+            echo "MANAGER_VERSION_NAME=UNVERIFIED"
+            echo "MANAGER_PROVENANCE=built-from-source@${IN_MANAGER_REF}"
+          } >> "$GITHUB_ENV"
+          echo "built $APK (package ${PKG})"
+
+      - name: Phase 12c — fetch the release APK
+        if: inputs.manager_source == 'download-release'
+        run: |
+          set -Eeuo pipefail
+          OUT="/tmp/manager.apk"
+          curl -fL --retry 5 --retry-delay 5 --max-time 300 -o "$OUT" "$IN_MANAGER_APK_URL"
+          [[ -s "$OUT" ]] || { echo "::error::manager APK download failed or empty"; exit 1; }
+          MAGIC="$(od -An -tx1 -N2 "$OUT" | tr -d ' \n')"
+          [[ "$MAGIC" == "504b" ]] || { echo "::error::manager APK is not a ZIP container (magic $MAGIC)"; exit 1; }
+
+          # The release tag is the path segment after /releases/download/.
+          URL_TAG="$(sed -nE 's#^.*/releases/download/([^/]+)/.*$#\1#p' <<<"$IN_MANAGER_APK_URL")"
+          [[ -n "$URL_TAG" ]] || { echo "::error::could not derive a release tag from manager_apk_url"; exit 1; }
+          [[ "$URL_TAG" == "$IN_MANAGER_REF" ]] || {
+            echo "::error::manager_apk_url tag '$URL_TAG' != manager_ref '$IN_MANAGER_REF'"; exit 1; }
+
+          # Prove the tag actually points at base_ref.
+          ( cd "$KERNEL_DIR" && git fetch --depth=1 origin "refs/tags/${URL_TAG}:refs/tags/${URL_TAG}" >/dev/null 2>&1 )
+          TAG_COMMIT="$(git -C "$KERNEL_DIR" rev-parse "refs/tags/${URL_TAG}^{commit}")"
+          [[ "$TAG_COMMIT" == "$IN_BASE_REF" ]] || {
+            echo "::error::tag $URL_TAG resolves to $TAG_COMMIT, not base_ref $IN_BASE_REF"; exit 1; }
+
+          # The release attaches a manager whose build number must equal the kernel's.
+          KVER_FILE="$(grep -rlE '^#define[[:space:]]+KERNEL_SU_VERSION|KERNEL_SU_VERSION[[:space:]]+[0-9]+' "$KSU_DIR" 2>/dev/null | sed -n 1p || true)"
+          KVER=""
+          if [[ -n "$KVER_FILE" ]]; then
+            KVER="$(sed -nE 's/.*KERNEL_SU_VERSION[[:space:]]+([0-9]+).*/\1/p' "$KVER_FILE" | sed -n 1p)"
+          fi
+          BASENAME="$(basename "$IN_MANAGER_APK_URL")"
+          if [[ -n "$KVER" ]]; then
+            [[ "$BASENAME" == *"$KVER"* ]] || {
+              echo "::error::manager asset '$BASENAME' does not carry the kernel build number $KVER"; exit 1; }
+            echo "build-number match: $KVER"
+          else
+            echo "::warning::KERNEL_SU_VERSION not found in source; build-number match skipped (UNVERIFIED)"
+          fi
+          {
+            echo "MANAGER_APK_SOURCE_PATH=$OUT"
+            echo "MANAGER_PACKAGE=UNVERIFIED"
+            echo "MANAGER_VERSION_CODE=UNVERIFIED"
+            echo "MANAGER_VERSION_NAME=${BASENAME}"
+            echo "MANAGER_PROVENANCE=release-asset@${URL_TAG}"
+          } >> "$GITHUB_ENV"
+
+      - name: Phase 12d — stage the manager APK and record it
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$ARTIFACT_DIR"
+          APK_NAME="KernelSU-manager-${DEVICE}-${TOOLCHAIN_LABEL}.apk"
+          cp "$MANAGER_APK_SOURCE_PATH" "$ARTIFACT_DIR/$APK_NAME"
+          [[ -s "$ARTIFACT_DIR/$APK_NAME" ]] || { echo "::error::staged APK is empty"; exit 1; }
+          echo "MANAGER_APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
+          echo "staged $APK_NAME"
+
+      # ── PHASE 13 — UAPI guard ─────────────────────────────────────────────
+      - name: Phase 13 — UAPI guard
+        run: |
+          set -Eeuo pipefail
+          : "${KERNEL_UAPI_VERSION:?kernel UAPI version not recorded}"
+          : "${MANAGER_UAPI_VERSION:?manager UAPI version not recorded}"
+          echo "kernel UAPI : $KERNEL_UAPI_VERSION ($KERNEL_UAPI_FILE:$KERNEL_UAPI_SYMBOL)"
+          echo "manager UAPI: $MANAGER_UAPI_VERSION ($MANAGER_UAPI_FILE)"
+          if [[ "$KERNEL_UAPI_VERSION" != "$MANAGER_UAPI_VERSION" ]]; then
+            echo "::error::Kernel and manager UAPI versions could not be matched. Refusing to publish a potentially incompatible root stack."
+            exit 1
+          fi
+          case "$KERNEL_UAPI_VERSION" in
+            4|5|6) echo "PASS: both sides are UAPI v$KERNEL_UAPI_VERSION" ;;
+            *) echo "::error::unhandled UAPI version $KERNEL_UAPI_VERSION"; exit 1 ;;
+          esac
+
+      # ── PHASE 14 — AnyKernel3 ─────────────────────────────────────────────
+      - name: Phase 14a — prepare AnyKernel3
         run: |
           set -Eeuo pipefail
           git clone --depth=1 "$ANYKERNEL_REPO" "$ANYKERNEL_DIR"
           rm -rf "$ANYKERNEL_DIR/.git" "$ANYKERNEL_DIR/modules" "$ANYKERNEL_DIR/patch" "$ANYKERNEL_DIR/ramdisk"
-          echo "AK3_DIR=$GITHUB_WORKSPACE/$ANYKERNEL_DIR" >> "$GITHUB_ENV"
+          cp "$KERNEL_DIR/arch/arm64/boot/Image.gz" "$ANYKERNEL_DIR/Image.gz"
 
-      # ── 4. Workspace ──────────────────────────────────────────────────────
-      - name: Prepare workspace directories
-        run: |
-          set -Eeuo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/$LOG_DIR" "$GITHUB_WORKSPACE/$OUT_DIR"
-          {
-            echo "ABS_LOG=$GITHUB_WORKSPACE/$LOG_DIR"
-            echo "ABS_OUT=$GITHUB_WORKSPACE/$OUT_DIR"
-            echo "ABS_KERNEL=$GITHUB_WORKSPACE/$KERNEL_DIR"
-            echo "ABS_TC=$GITHUB_WORKSPACE/toolchains/clang"
-          } >> "$GITHUB_ENV"
-
-      - name: Resolve build identity
-        run: |
-          set -Eeuo pipefail
-          BRAND="$FINAL_BRAND"
-          [[ "${BRAND:0:1}" == "-" ]] || { echo "FATAL: brand must start with '-'" >&2; exit 1; }
-          UNAME_PREVIEW="Linux version ${KERNEL_VERSION}${BRAND} (${FINAL_BUILD_USER}@${FINAL_BUILD_HOST}) #${FINAL_BUILD_VERSION} SMP PREEMPT"
-          {
-            echo "BRAND=$BRAND"
-            echo "BUILD_USER=$FINAL_BUILD_USER"
-            echo "BUILD_HOST=$FINAL_BUILD_HOST"
-            echo "BUILD_VERSION=$FINAL_BUILD_VERSION"
-            echo "KBUILD_BUILD_TIMESTAMP=$FINAL_BUILD_DATE"
-            echo "UNAME_PREVIEW=$UNAME_PREVIEW"
-          } >> "$GITHUB_ENV"
-          {
-            echo "profile=$PROFILE"
-            echo "toolchain=$TOOLCHAIN"
-            echo "brand=$BRAND"
-            echo "uname_preview=$UNAME_PREVIEW"
-          } > "$ABS_LOG/inputs.env"
-
-      # ── 4a2. Guard — build-flag env vars present ──────────────────────────
-      - name: Guard — required Chimera build-flag env vars present
-        run: |
-          set -Eeuo pipefail
-          : "${CHIMERA_KCFLAGS:?CHIMERA_KCFLAGS is empty/unset — check the env: block}"
-          : "${CHIMERA_KBUILD_LDFLAGS:?CHIMERA_KBUILD_LDFLAGS is empty/unset — check the env: block}"
-          case " $CHIMERA_KCFLAGS " in
-            *" -fuse-ld=lld "*) : ;;
-            *) echo "FATAL: -fuse-ld=lld missing from CHIMERA_KCFLAGS." >&2; exit 1 ;;
-          esac
-          echo "OK: KCFLAGS=$CHIMERA_KCFLAGS"
-          echo "OK: KBUILD_LDFLAGS=$CHIMERA_KBUILD_LDFLAGS"
-
-      # ── 4b. Kernel identity / KCFLAGS hash ────────────────────────────────
-      - name: Generate kernel identity and hash flags
-        if: ${{ inputs.dry_run != true }}
-        run: |
-          set -Eeuo pipefail
-          KCFLAGS_HASH="$(printf '%s\n' "$CHIMERA_KCFLAGS" | sha256sum | cut -d' ' -f1)"
-          KERNEL_RELEASE="${KERNEL_VERSION}${BRAND}"
-          KERNEL_IDENTITY="chimera-mk10/${PROFILE}/${TOOLCHAIN}/${KERNEL_RELEASE}"
-          {
-            echo "KCFLAGS_HASH=$KCFLAGS_HASH"
-            echo "KERNEL_RELEASE=$KERNEL_RELEASE"
-            echo "KERNEL_IDENTITY=$KERNEL_IDENTITY"
-          } >> "$GITHUB_ENV"
-          {
-            echo "kernel_name=$KERNEL_NAME"
-            echo "kernel_version=$KERNEL_VERSION"
-            echo "kernel_release=$KERNEL_RELEASE"
-            echo "device=$KERNEL_DEVICE"
-            echo "platform=$KERNEL_PLATFORM"
-            echo "profile=$PROFILE"
-            echo "toolchain=$TOOLCHAIN"
-            echo "kcflags=$CHIMERA_KCFLAGS"
-            echo "kbuild_ldflags=$CHIMERA_KBUILD_LDFLAGS"
-            echo "kcflags_sha256=$KCFLAGS_HASH"
-            echo "identity=$KERNEL_IDENTITY"
-          } > "$ABS_LOG/kernel-identity.txt"
-          echo "Kernel identity: $KERNEL_IDENTITY"
-          echo "KCFLAGS SHA-256: $KCFLAGS_HASH"
-
-      # ── 5. Validate base ──────────────────────────────────────────────────
-      - name: Preflight — verify base ref and clean worktree
+      - name: Phase 14b — locate the DTB
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
-          if [[ -n "$(git status --porcelain --ignore-submodules=none)" ]]; then
-            echo "FATAL: base checkout is not clean" >&2
-            git status --short
-            exit 1
-          fi
-          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' Makefile | tee "$ABS_LOG/kernel-version.log"
-          grep -qE '^VERSION\s*=\s*4$' Makefile && grep -qE '^PATCHLEVEL\s*=\s*9$' Makefile || {
-            echo "FATAL: base is not the expected 4.9.x tree — refusing to proceed" >&2
-            exit 1
-          }
-          BASE_COMMIT="$(git rev-parse HEAD)"
-          [[ "$BASE_COMMIT" == "$IN_BASE_REF" ]] || {
-            echo "FATAL: checked-out HEAD ($BASE_COMMIT) != requested base_ref ($IN_BASE_REF)" >&2
-            exit 1
-          }
-          echo "$BASE_COMMIT" > "$ABS_LOG/base-commit.txt"
-          echo "BASE_COMMIT=$BASE_COMMIT" >> "$GITHUB_ENV"
-          echo "Base: $BASE_REPO @ $BASE_COMMIT"
-          [[ -f "$DEFCONFIG" ]] || { echo "FATAL: DEFCONFIG not found at $DEFCONFIG" >&2; exit 1; }
-          echo "OK: DEFCONFIG present at $DEFCONFIG"
-
-      # ── 6. xxksu submodule pin ────────────────────────────────────────────
-      - name: Verify / re-pin xxksu (KernelSU) submodule commit
-        working-directory: ${{ env.KERNEL_DIR }}
-        run: |
-          set -Eeuo pipefail
-          KSU_SUB="KernelSU"
-          [[ -d "$KSU_SUB/.git" || -f "$KSU_SUB/.git" ]] || {
-            echo "FATAL: KernelSU submodule not populated — submodules:recursive checkout failed?" >&2
-            exit 1
-          }
-          ACTUAL="$(git -C "$KSU_SUB" rev-parse HEAD)"
-          if [[ "$ACTUAL" != "$IN_KSU_COMMIT" ]]; then
-            echo "Submodule at $ACTUAL, requested $IN_KSU_COMMIT — checking out requested commit"
-            git -C "$KSU_SUB" fetch --no-tags --depth=100 origin "$IN_KSU_COMMIT"
-            git -C "$KSU_SUB" checkout --detach "$IN_KSU_COMMIT"
-            ACTUAL="$(git -C "$KSU_SUB" rev-parse HEAD)"
-          fi
-          echo "$ACTUAL" > "$ABS_LOG/ksu-commit.txt"
-          echo "KSU_GIT_VERSION=$(git -C "$KSU_SUB" rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          echo "xxksu (KernelSU) commit: $ACTUAL"
-
-      # ── 7. xxksu build-system wiring (replaces Mk9 steps 7/7b/8/9) ────────
-      # xxksu self-registers its hooks at runtime, so there are no manual call
-      # sites to verify. What can silently break is the Kconfig/Makefile plumbing
-      # connecting the submodule, which is what this checks (paths relative to kernel/).
-      - name: Verify xxksu build-system wiring
-        working-directory: ${{ env.KERNEL_DIR }}
-        run: |
-          set -Eeuo pipefail
-          FAIL=0
-          check() {
-            if grep -qE "$2" "$3" 2>/dev/null; then echo "OK:    $1"; else echo "FATAL: $1 — not found in $3"; FAIL=1; fi
-          }
-          check "drivers/Kconfig sources drivers/kernelsu/Kconfig" 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-          check "drivers/Makefile builds kernelsu/ under CONFIG_KSU" 'obj-\$\(CONFIG_KSU\) \+= kernelsu/' drivers/Makefile
-          check "fs/Makefile builds susfs.o under CONFIG_KSU_SUSFS" 'obj-\$\(CONFIG_KSU_SUSFS\) \+= susfs.o' fs/Makefile
-          check ".gitmodules maps KernelSU to gavdoc38/KernelSU (xxksu)" 'url = https://github.com/gavdoc38/KernelSU(\.git)?$' .gitmodules
-          if [[ -L drivers/kernelsu ]]; then
-            echo "OK:    drivers/kernelsu is a symlink -> $(readlink drivers/kernelsu)"
-            [[ -d drivers/kernelsu ]] && echo "OK:    symlink resolves (submodule populated)" || {
-              echo "FATAL: drivers/kernelsu symlink target does not resolve" >&2; FAIL=1; }
+          EXACT="$PWD/arch/arm64/boot/dts/exynos/exynos9810-${DEVICE}.dtb"
+          if [[ -f "$EXACT" ]]; then
+            cp "$EXACT" "$GITHUB_WORKSPACE/$ANYKERNEL_DIR/dtb"
+            echo "DTB (exact): $(basename "$EXACT")"
+            echo "DTB_NOTE=exact match" >> "$GITHUB_ENV"
           else
-            echo "FATAL: drivers/kernelsu is not a symlink (expected -> ../KernelSU/kernel) — upstream layout changed?" >&2
-            FAIL=1
+            mapfile -t M < <(find arch/arm64/boot/dts -iname "*${DEVICE}*.dtb" | sort)
+            [[ "${#M[@]}" -gt 0 ]] || { echo "::error::no DTB matches *${DEVICE}*.dtb"; exit 1; }
+            if [[ "${#M[@]}" -eq 1 ]]; then
+              cp "${M[0]}" "$GITHUB_WORKSPACE/$ANYKERNEL_DIR/dtb"
+              echo "DTB (single): ${M[0]}"
+              echo "DTB_NOTE=single match" >> "$GITHUB_ENV"
+            else
+              printf '%s\n' "${M[@]}"
+              cat "${M[@]}" > "$GITHUB_WORKSPACE/$ANYKERNEL_DIR/dtb"
+              echo "DTB (concatenated ${#M[@]} matches — REQUIRES CONFIRMATION)"
+              echo "DTB_NOTE=concatenated ${#M[@]} matches (UNVERIFIED)" >> "$GITHUB_ENV"
+            fi
           fi
-          for f in KernelSU/kernel/ksu.c KernelSU/kernel/Kconfig KernelSU/kernel/hook/lsm_hooks_list.c KernelSU/kernel/hook/syscall_table_hook_arm64.c; do
-            [[ -f "$f" ]] && echo "OK:    $f" || { echo "FATAL: $f not found — submodule content missing or layout changed" >&2; FAIL=1; }
-          done
-          grep -qE 'device_initcall\(kernelsu_init\)' KernelSU/kernel/ksu.c || {
-            echo "FATAL: kernelsu_init is not registered via device_initcall — xxksu entry point may have moved" >&2
-            FAIL=1
-          }
-          [[ "$FAIL" -eq 0 ]] || { echo "xxksu wiring expected from base_ref=$IN_BASE_REF was not found."; exit 1; }
-          echo "PASS: xxksu build-system wiring intact — no manual hook call-sites required"
+          [[ -s "$GITHUB_WORKSPACE/$ANYKERNEL_DIR/dtb" ]] || { echo "::error::dtb payload is empty"; exit 1; }
 
-      # ── 11. Chimera overlay ───────────────────────────────────────────────
-      # Runs the overlay script with cwd = kernel/. Its single $GITHUB_WORKSPACE
-      # reference (the madera patch path) is scoped to chimera_overlay/ for this
-      # one command (VAR=x cmd — not exported). Coupling is guarded in the overlay-files step.
-      - name: Apply Chimera overlay
-        working-directory: ${{ env.KERNEL_DIR }}
+      - name: Phase 14c — patch anykernel.sh
         run: |
           set -Eeuo pipefail
-          LOG="$ABS_LOG/overlay.log"
-          echo "Chimera overlay started at $(date -u)" > "$LOG"
-          echo "Overlay source: $CHIMERA_REPO @ $CHIMERA_SHA" | tee -a "$LOG"
+          AK="$ANYKERNEL_DIR/anykernel.sh"
+          [[ -f "$AK" ]] || { echo "::error::$AK missing"; exit 1; }
           sed -i \
-            '/^CONFIG_LOCALVERSION=/d;/^CONFIG_DEFAULT_HOSTNAME=/d;/^CONFIG_CC_STACKPROTECTOR_STRONG=/d;/^CONFIG_CC_STACKPROTECTOR=/d' \
-            "$DEFCONFIG"
-          printf 'CONFIG_LOCALVERSION="%s"\nCONFIG_DEFAULT_HOSTNAME="%s"\n# CONFIG_CC_STACKPROTECTOR_STRONG is not set\nCONFIG_CC_STACKPROTECTOR=y\n' \
-            "$BRAND" "$BUILD_HOST" >> "$DEFCONFIG"
-          printf '#!/bin/sh\nprintf "%%s" "%s"\n' "$BRAND" > scripts/setlocalversion
-          chmod +x scripts/setlocalversion
-          echo "$BRAND" > localversion
-          GITHUB_WORKSPACE="$ABS_OVERLAY" bash "$ABS_OVERLAY/patches/apply_chimera_overlay_patches.sh" 2>&1 | tee -a "$LOG"
-          echo "Overlay applied (profile=$PROFILE, brand=$BRAND)" | tee -a "$LOG"
+            -e "s|^kernel\.string=.*|kernel.string=Exynos9810 xxksu+SUSFS (Linux ${KERNEL_VERSION}) [${TOOLCHAIN_LABEL}]|" \
+            -e "s|^device\.name1=.*|device.name1=${DEVICE}|" \
+            -e "s|^block=.*|block=/dev/block/by-name/boot|" \
+            -e "s|^is_slot_device=.*|is_slot_device=0|" \
+            "$AK"
+          grep -qE "^kernel\.string=Exynos9810" "$AK" || { echo "::error::kernel.string not patched"; exit 1; }
+          grep -qx "device.name1=${DEVICE}" "$AK" || { echo "::error::device.name1 not patched"; exit 1; }
+          grep -qx 'block=/dev/block/by-name/boot' "$AK" || { echo "::error::block not patched"; exit 1; }
+          grep -qx 'is_slot_device=0' "$AK" || { echo "::error::is_slot_device not patched"; exit 1; }
+          grep -nE '^(kernel\.string|device\.name1|block|is_slot_device)=' "$AK"
 
-      # ── 11b. Verify overlay landed ────────────────────────────────────────
-      # Markers/paths unchanged from Mk9; all passed on the d6c6d8b base in CI run 35862553362.
-      - name: Verify Chimera overlay markers
-        working-directory: ${{ env.KERNEL_DIR }}
+      # ── PHASE 15 — package ────────────────────────────────────────────────
+      - name: Phase 15a — build the flashable ZIP
         run: |
           set -Eeuo pipefail
-          FAIL=0
-          check() {
-            if grep -q "$2" "$3" 2>/dev/null; then echo "OK:    $1"; else echo "FATAL: $1 — marker '$2' not found in $3"; FAIL=1; fi
-          }
-          check "UFC short-circuit"                 "CMK9_UFC_SHORT_CIRCUIT"        "drivers/cpufreq/exynos-ufc.c"
-          check "mem_rw() SUS_MAP guard"            "CMK9_MEM_RW_SUS_MAP_GUARD"     "fs/proc/base.c"
-          check "namei sus_path sub-path recheck"   "CMK9_NAMEI_SUS_PATH_RECHECK"   "fs/namei.c"
-          check "board DTS tuning"                  "CMK9_DTS_BOARD_TUNING"         "arch/arm64/boot/dts/exynos/exynos9810-star2lte_eur_open_26.dts"
-          check "sugov rate limit tuning"           "CMK9_SUGOV_RATE_LIMIT"         "kernel/sched/cpufreq_schedutil.c"
-          check "sugov kthread priority (SCHED_RR)" "CMK9_SUGOV_KTHREAD_PRIORITY"   "kernel/sched/cpufreq_schedutil.c"
-          check "sugov_init() rate limit"           "CMK9_SUGOV_INIT_RATE_LIMIT"    "kernel/sched/cpufreq_schedutil.c"
-          check "fair.c min_granularity tuned"      'normalized_sysctl_sched_min_granularity = 5000000ULL' "kernel/sched/fair.c"
-          check "fair.c migration_cost tuned"       'sysctl_sched_migration_cost = 2000000UL'              "kernel/sched/fair.c"
-          [[ "$FAIL" -eq 0 ]] || exit 1
-          echo "PASS: all Chimera overlay markers present"
-
-      # ── 11c. Toolchain resolution ─────────────────────────────────────────
-      - name: Resolve toolchain configuration
-        run: |
-          set -Eeuo pipefail
-          TC_URL=""
-          TC_ARCHIVE_FMT="tar.gz"
-          TC_CACHE_KEY=""
-          TC_HOSTLDFLAGS=""
-          TC_SHA256=""
-          case "$TOOLCHAIN" in
-            aosp19)
-              TC_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-15.0.0_r10/clang-r536225.tar.gz"
-              TC_CACHE_KEY="aosp-clang-r536225-ubuntu-24.04-v2" ;;
-            aosp20)
-              TC_URL="https://gitlab.com/kei-space/clang/r547379/-/archive/master/r547379-master.tar.gz"
-              TC_CACHE_KEY="aosp-clang-r547379-ubuntu-24.04-v2" ;;
-            aosp21)
-              TC_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/21b19c041de1f1df9b97fd9902ae5405c6cf8eb9/clang-r563880c.tar.gz"
-              TC_CACHE_KEY="aosp-clang-r563880c-ubuntu-24.04-v2" ;;
-            aosp22)
-              TC_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/mirror-goog-main-llvm-toolchain-source/clang-r596125.tar.gz"
-              TC_CACHE_KEY="aosp-clang-r596125-ubuntu-24.04-v2" ;;
-            aosp23)
-              # UNVERIFIED — REQUIRES CONFIRMATION: r614150 (reported as Clang 23.0.1),
-              # URL supplied by the user, not audited (see header). No TC_SHA256 pinned.
-              TC_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/28337064939c0b4bb5804cddf35fb03d860edcf6/clang-r614150.tar.gz"
-              TC_CACHE_KEY="aosp-clang-r614150-ubuntu-24.04-v1" ;;
-            llvm20)
-              TC_URL="https://mirrors.edge.kernel.org/pub/tools/llvm/files/llvm-20.1.8-x86_64.tar.xz"
-              TC_ARCHIVE_FMT="tar.xz"
-              TC_CACHE_KEY="korg-clang-20.1.8-ubuntu-24.04-v1" ;;
-            llvm21)
-              TC_URL="https://mirrors.edge.kernel.org/pub/tools/llvm/files/llvm-21.1.0-x86_64.tar.xz"
-              TC_ARCHIVE_FMT="tar.xz"
-              TC_CACHE_KEY="llvm-clang-21.1.0-ubuntu-24.04-v1" ;;
-            llvm22)
-              TC_URL="https://mirrors.edge.kernel.org/pub/tools/llvm/files/llvm-22.1.7-x86_64.tar.xz"
-              TC_ARCHIVE_FMT="tar.xz"
-              TC_CACHE_KEY="llvm-clang-22.1.7-ubuntu-24.04-v1" ;;
-            neutron19)
-              TC_URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/10032024/neutron-clang-10032024.tar.zst"
-              TC_ARCHIVE_FMT="tar.zst"
-              TC_CACHE_KEY="neutron-clang-10032024-ubuntu-24.04-v2" ;;
-            neutron23)
-              TC_URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/30062026/neutron-clang-30062026.tar.zst"
-              TC_ARCHIVE_FMT="tar.zst"
-              TC_CACHE_KEY="neutron-clang-30062026-ubuntu-24.04-v2" ;;
-            neutron24)
-              TC_URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/30072026/neutron-clang-30072026.tar.zst"
-              TC_ARCHIVE_FMT="tar.zst"
-              TC_CACHE_KEY="neutron-clang-30072026-ubuntu-24.04-v2" ;;
-            zyc_stable)
-              TC_URL="$(curl -fsSL "https://raw.githubusercontent.com/ZyCromerZ/Clang/main/Clang-main-link.txt" || true)"
-              if [[ -n "$TC_URL" ]]; then
-                TC_CACHE_KEY="zyc-clang-ubuntu-24.04-$(printf '%s' "$TC_URL" | sha256sum | cut -c1-16)"
-              else
-                TC_CACHE_KEY="zyc-clang-ubuntu-24.04-lookup-failed"
-              fi ;;
-            weebx)
-              TC_URL="https://github.com/XSans0/WeebX-Clang/releases/download/WeebX-Clang-20.0.0git-release/WeebX-Clang-20.0.0git.tar.gz"
-              TC_CACHE_KEY="weebx-clang-20.0.0git-20241206-ubuntu-24.04-v1"
-              TC_SHA256="a2ac878d7f26fc1ac7d90d1330e4e34b62676d3a2326673b78b7799e1d8a0a7c" ;;
-            *)
-              echo "ERROR: unsupported toolchain '$TOOLCHAIN'" >&2; exit 1 ;;
-          esac
-          {
-            echo "TC_URL=$TC_URL"
-            echo "TC_ARCHIVE_FMT=$TC_ARCHIVE_FMT"
-            echo "TC_CACHE_KEY=$TC_CACHE_KEY"
-            echo "TC_HOSTLDFLAGS=$TC_HOSTLDFLAGS"
-            echo "TC_SHA256=$TC_SHA256"
-          } >> "$GITHUB_ENV"
-
-      - name: Cache toolchain
-        uses: actions/cache@v4
-        id: tc-cache
-        with:
-          path: toolchains/clang
-          key: ${{ env.TC_CACHE_KEY }}
-
-      - name: Download and extract toolchain
-        if: steps.tc-cache.outputs.cache-hit != 'true'
-        run: |
-          set -Eeuo pipefail
-          rm -rf "$ABS_TC"
-          mkdir -p "$ABS_TC"
-          ARCHIVE="/tmp/clang_archive"
-          [[ -n "$TC_URL" ]] || {
-            echo "FATAL: TC_URL is empty (zyc_stable's dynamic link lookup may have failed upstream)" >&2
-            exit 1
-          }
-          DL_HOST="$(printf '%s' "$TC_URL" | sed -E 's#^[a-z]+://([^/]+)/.*#\1#')"
-          if [[ "$DL_HOST" == "android.googlesource.com" ]]; then
-            # aria2's default 16-connection range mode got HTTP 503 from this host
-            # (observed). Root cause UNVERIFIED — single-connection curl + backoff instead.
-            echo "android.googlesource.com — single-connection curl with backoff"
-            for attempt in $(seq 1 8); do
-              if curl -fL --connect-timeout 30 --max-time 300 -o "$ARCHIVE" "$TC_URL"; then break; fi
-              echo "curl attempt $attempt/8 failed (likely 503 throttle); backing off $((attempt * 10))s" >&2
-              rm -f "$ARCHIVE"
-              sleep $((attempt * 10))
-            done
-          else
-            aria2c -x 16 -s 16 -k 1M -c --max-tries=5 --retry-wait=5 --timeout=60 \
-              --dir=/tmp --out=clang_archive "$TC_URL"
-          fi
-          [[ -s "$ARCHIVE" ]] || {
-            echo "FATAL: toolchain download failed or empty (host: ${DL_HOST:-unknown})" >&2
-            exit 1
-          }
-          if [[ -n "${TC_SHA256:-}" ]]; then
-            GOT="$(sha256sum "$ARCHIVE" | cut -d' ' -f1)"
-            [[ "$GOT" == "$TC_SHA256" ]] || {
-              echo "FATAL: toolchain SHA-256 mismatch (expected $TC_SHA256, got $GOT)" >&2
-              exit 1
-            }
-            echo "OK: toolchain archive SHA-256 verified"
-          fi
-          case "$TC_ARCHIVE_FMT" in
-            tar.gz|tar) tar -C "$ABS_TC" -xzf "$ARCHIVE" ;;
-            tar.xz)     tar -C "$ABS_TC" -xJf "$ARCHIVE" ;;
-            tar.zst)    zstd -d "$ARCHIVE" -o /tmp/clang.tar --force && tar -C "$ABS_TC" -xf /tmp/clang.tar ;;
-            *) echo "FATAL: unrecognized TC_ARCHIVE_FMT '$TC_ARCHIVE_FMT'" >&2; exit 1 ;;
-          esac
-          [[ -n "$(find "$ABS_TC" -type f -print -quit)" ]] || {
-            echo "FATAL: extraction succeeded but $ABS_TC contains no files" >&2
-            exit 1
-          }
-          echo "Toolchain ready: $(find "$ABS_TC" -type f | wc -l) file(s)"
-
-      - name: Configure toolchain PATH
-        run: |
-          set -Eeuo pipefail
-          ACTUAL_BIN="$(find "$ABS_TC" -type d -name bin -printf '%d\t%p\n' | sort -n | cut -f2 | sed -n 1p)"
-          [[ -n "$ACTUAL_BIN" && -d "$ACTUAL_BIN" ]] || {
-            echo "FATAL: no 'bin' directory inside extracted toolchain ($ABS_TC)" >&2
-            exit 1
-          }
-          echo "Toolchain bin: $ACTUAL_BIN"
-          chmod +x "$ACTUAL_BIN"/* 2>/dev/null || true
-          echo "$ACTUAL_BIN" >> "$GITHUB_PATH"
-
-      - name: Verify Toolchain and capture compiler identity
-        run: |
-          set -Eeuo pipefail
-          for bin in clang llvm-nm llvm-objdump llvm-ar llvm-objcopy llvm-strip ld.lld; do
-            command -v "$bin" >/dev/null 2>&1 || { echo "FATAL: required toolchain binary '$bin' not found in PATH" >&2; exit 1; }
+          mkdir -p "$ARTIFACT_DIR"
+          STAMP="$(date -u +%Y%m%d-%H%M)"
+          ZIP="Exynos9810-${DEVICE}-xxksu-susfs-${TOOLCHAIN_LABEL}-${STAMP}.zip"
+          ( cd "$ANYKERNEL_DIR" && zip -r9 "$GITHUB_WORKSPACE/$ARTIFACT_DIR/$ZIP" . )
+          [[ -s "$ARTIFACT_DIR/$ZIP" ]] || { echo "::error::ZIP not created or empty"; exit 1; }
+          for entry in anykernel.sh Image.gz dtb \
+                       META-INF/com/google/android/update-binary \
+                       META-INF/com/google/android/updater-script; do
+            unzip -l "$ARTIFACT_DIR/$ZIP" | grep -qF " $entry" || {
+              echo "::error::ZIP is missing required entry $entry"; exit 1; }
           done
-          CLANG_VERSION="$(clang --version | sed -n 1p)"
-          LLD_VERSION="$(ld.lld --version | sed -n 1p)"
-          [[ -n "$CLANG_VERSION" ]] || { echo "FATAL: clang --version produced no output" >&2; exit 1; }
-          echo "$CLANG_VERSION"; echo "$LLD_VERSION"
-          llvm-nm --version | sed -n 1p
-          llvm-objdump --version | sed -n 1p
-          TC_IDENTITY_HASH="$(printf '%s\n%s\n' "$CLANG_VERSION" "$LLD_VERSION" | sha256sum | cut -c1-16)"
-          {
-            echo "CLANG_VERSION=$CLANG_VERSION"
-            echo "TC_IDENTITY_HASH=$TC_IDENTITY_HASH"
-          } >> "$GITHUB_ENV"
-          printf '%s\n%s\n' "$CLANG_VERSION" "$LLD_VERSION" > "$ABS_LOG/toolchain-identity.txt"
+          echo "KERNEL_ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
+          echo "packaged $ZIP ($(stat -c%s "$ARTIFACT_DIR/$ZIP") bytes)"
 
-      # ── 12. Kconfig fragments: sanitize + validate ────────────────────────
-      # merge_config.sh finds symbols with `grep -w`, so a COMMENT that merely names
-      # CONFIG_KSU_TAMPER_SYSCALL_TABLE is treated as a redefinition and appended to
-      # .config as junk (seen in CI: ~80 stray comment lines). The merge therefore
-      # consumes comment-stripped copies; the overlay files are never modified.
-      - name: Validate Kconfig fragments (sanitize, symbol-check)
+      - name: Phase 15b — manifest and checksums
         run: |
           set -Eeuo pipefail
-          FRAG_DIR="$ABS_LOG/fragments"
-          mkdir -p "$FRAG_DIR"
-          sanitize_frag() {
-            grep -E '^(CONFIG_[A-Za-z0-9_]+=.*|# CONFIG_[A-Za-z0-9_]+ is not set)[[:space:]]*$' "$1" | sed 's/[[:space:]]*$//' || true
-          }
-          for name in chimera-xxksu-susfs chimera-device-specific; do
-            SRC="$ABS_OVERLAY/$name.cfg"
-            [[ -s "$SRC" ]] || { echo "FATAL: $SRC missing or empty" >&2; exit 1; }
-            sanitize_frag "$SRC" > "$FRAG_DIR/$name.cfg"
-            [[ -s "$FRAG_DIR/$name.cfg" ]] || { echo "FATAL: $name.cfg has no CONFIG_ lines after sanitizing" >&2; exit 1; }
-            echo "$name.cfg: kept $(wc -l < "$FRAG_DIR/$name.cfg") of $(wc -l < "$SRC") lines"
-          done
-          echo "FRAG_DIR=$FRAG_DIR" >> "$GITHUB_ENV"
-          CFG="$FRAG_DIR/chimera-xxksu-susfs.cfg"
-          grep -qx 'CONFIG_KSU=y' "$CFG"       || { echo "FATAL: CONFIG_KSU=y missing from chimera-xxksu-susfs.cfg" >&2; exit 1; }
-          grep -qx 'CONFIG_KSU_SUSFS=y' "$CFG" || { echo "FATAL: CONFIG_KSU_SUSFS=y missing from chimera-xxksu-susfs.cfg" >&2; exit 1; }
-          grep -qxE 'CONFIG_KSU_TAMPER_SYSCALL_TABLE=y|CONFIG_KSU_LSM_SECURITY_HOOKS=y' "$CFG" || {
-            echo "FATAL: neither CONFIG_KSU_TAMPER_SYSCALL_TABLE nor CONFIG_KSU_LSM_SECURITY_HOOKS is set — xxksu would have no active hook path" >&2
-            exit 1
-          }
-          if grep -qhE 'CONFIG_KSU_MANUAL_HOOK|CONFIG_KSU_KPROBES_HOOK' "$FRAG_DIR"/*.cfg; then
-            echo "FATAL: CONFIG_KSU_MANUAL_HOOK / CONFIG_KSU_KPROBES_HOOK are KernelSU-Next symbols, invalid in xxksu — remove from the overlay fragments" >&2
-            exit 1
-          fi
-          # Every CONFIG_KSU* symbol a fragment sets must exist in the pinned xxksu
-          # Kconfig; otherwise Kconfig silently drops it.
-          KSU_KCONFIGS="$ABS_KERNEL/KernelSU/kernel"
-          FAIL=0
-          while IFS= read -r sym; do
-            if grep -rqE "^(menu)?config ${sym#CONFIG_}[[:space:]]*$" "$KSU_KCONFIGS" --include='Kconfig*'; then
-              echo "OK:    $sym defined in xxksu Kconfig"
-            else
-              echo "FATAL: $sym is set by a fragment but not defined in KernelSU/kernel Kconfig*" >&2
-              FAIL=1
-            fi
-          done < <(grep -ohE '^(# )?CONFIG_KSU[A-Za-z0-9_]*' "$FRAG_DIR"/*.cfg | sed 's/^# //' | sort -u)
-          [[ "$FAIL" -eq 0 ]] || exit 1
-          cat "$CFG"
-
-      # ── 13. Merge Kconfig ─────────────────────────────────────────────────
-      # Mk9 step 14 (hook-mode normalisation) is intentionally absent: xxksu has no
-      # MANUAL_HOOK/KPROBES_HOOK. After olddefconfig, every fragment symbol is
-      # compared with the final .config (warning-only; hard guards follow).
-      - name: Merge Kconfig fragments
-        working-directory: ${{ env.KERNEL_DIR }}
-        run: |
-          set -Eeuo pipefail
-          make O="$ABS_OUT" $MK_COMMON "$(basename "$DEFCONFIG")" | tee "$ABS_LOG/defconfig-base.log"
-          scripts/kconfig/merge_config.sh -m -O "$ABS_OUT" "$ABS_OUT/.config" \
-            "$FRAG_DIR/chimera-xxksu-susfs.cfg" "$FRAG_DIR/chimera-device-specific.cfg" \
-            | tee "$ABS_LOG/merge-config.log"
-          make O="$ABS_OUT" $MK_COMMON olddefconfig | tee -a "$ABS_LOG/merge-config.log"
-          echo "========== xxksu hook-mode symbols after merge+olddefconfig =========="
-          grep '^CONFIG_KSU' "$ABS_OUT/.config" || true
-          cp "$ABS_OUT/.config" "$ABS_LOG/post-merge.config"
-
-          DRIFT=0
-          : > "$ABS_LOG/fragment-drift.log"
-          re_unset='^# (CONFIG_[A-Za-z0-9_]+) is not set$'
-          re_set='^(CONFIG_[A-Za-z0-9_]+)=(.*)$'
-          for frag in "$FRAG_DIR/chimera-xxksu-susfs.cfg" "$FRAG_DIR/chimera-device-specific.cfg"; do
-            while IFS= read -r line; do
-              if   [[ "$line" =~ $re_set   ]]; then sym="${BASH_REMATCH[1]}"; want="${BASH_REMATCH[2]}"
-              elif [[ "$line" =~ $re_unset ]]; then sym="${BASH_REMATCH[1]}"; want="n"
-              else continue; fi
-              if [[ "$want" == "n" ]]; then
-                if grep -qE "^${sym}=[ym]$" "$ABS_OUT/.config"; then
-                  echo "DRIFT: $(basename "$frag") wants ${sym} off, final .config has it on" | tee -a "$ABS_LOG/fragment-drift.log"
-                  DRIFT=$((DRIFT + 1))
-                fi
-              elif ! grep -qxF "${sym}=${want}" "$ABS_OUT/.config"; then
-                echo "DRIFT: $(basename "$frag") wants ${sym}=${want}, final .config has: $(grep -E "^(# )?${sym}[= ]" "$ABS_OUT/.config" | sed -n 1p || true)" | tee -a "$ABS_LOG/fragment-drift.log"
-                DRIFT=$((DRIFT + 1))
-              fi
-            done < "$frag"
-          done
-          if [[ "$DRIFT" -gt 0 ]]; then
-            echo "::warning::$DRIFT fragment symbol(s) did not survive olddefconfig — see logs/fragment-drift.log (missing dependency, or symbol not in this tree's Kconfig)"
-          else
-            echo "OK: every fragment symbol is present in the final .config as requested"
-          fi
-
-      # ── 14b. Security/config guard ────────────────────────────────────────
-      # Every SUSFS symbol chimera-xxksu-susfs.cfg sets to =y is build-FATAL here
-      # (2026-09-27), because the merge step only warns when one is dropped by an
-      # unmet `depends on`. This does NOT address the demo-scan "Soinfo block gaps"
-      # finding — that is a userspace linker-ledger issue no Kconfig symbol gates
-      # (UNVERIFIED root cause; see header).
-      - name: Guard pass — verify security restrictions disabled and KSU/SUSFS enabled
-        working-directory: ${{ env.KERNEL_DIR }}
-        run: |
-          set -Eeuo pipefail
-          CFG="$ABS_OUT/.config"
-          FORBIDDEN=(
-            CONFIG_RKP_KDP CONFIG_UH_RKP CONFIG_TIMA CONFIG_TIMA_LKMAUTH CONFIG_FIVE
-            CONFIG_SEC_RESTRICT_ROOTING CONFIG_SEC_RESTRICT_SETUID CONFIG_SECURITY_DEFEX CONFIG_KNOX_KAP
-          )
-          REQUIRED=(
-            CONFIG_KSU CONFIG_KSU_SUSFS
-            CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SUS_KSTAT
-            CONFIG_KSU_SUSFS_SUS_MOUNT CONFIG_KSU_SUSFS_TRY_UMOUNT CONFIG_KSU_SUSFS_SPOOF_UNAME
-            CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
-            CONFIG_KSU_SUSFS_OPEN_REDIRECT CONFIG_KSU_SUSFS_SUS_MEMFD
-            CONFIG_HZ_300
-            CONFIG_TCP_CONG_ADVANCED CONFIG_TCP_CONG_BBR CONFIG_TCP_CONG_CUBIC CONFIG_DEFAULT_BBR
-            CONFIG_NET_SCHED CONFIG_NET_SCH_FQ CONFIG_NET_SCH_FQ_CODEL
-          )
-          FAIL=0
-          : > "$ABS_LOG/config-guard.log"
-          for sym in "${FORBIDDEN[@]}"; do
-            if grep -qE "^${sym}=y" "$CFG"; then echo "FATAL: $sym=y" | tee -a "$ABS_LOG/config-guard.log"; FAIL=1
-            else echo "OK: $sym disabled" | tee -a "$ABS_LOG/config-guard.log"; fi
-          done
-          for sym in "${REQUIRED[@]}"; do
-            if grep -qE "^${sym}=y" "$CFG"; then echo "OK: $sym=y" | tee -a "$ABS_LOG/config-guard.log"
-            else echo "FATAL: $sym is not enabled" | tee -a "$ABS_LOG/config-guard.log"; FAIL=1; fi
-          done
-          grep -qE '^CONFIG_KSU_TAMPER_SYSCALL_TABLE=y|^CONFIG_KSU_LSM_SECURITY_HOOKS=y' "$CFG" || {
-            echo "FATAL: no xxksu hook-mode symbol enabled in final .config" | tee -a "$ABS_LOG/config-guard.log"
-            FAIL=1
-          }
-          # SUSFS_ENABLE_LOG is bring-up only (dmesg noise = leak surface): fatal for
-          # do_release=true, warning otherwise.
-          if grep -qE '^CONFIG_KSU_SUSFS_ENABLE_LOG=y' "$CFG"; then
-            if [[ "$IN_DO_RELEASE" == "true" ]]; then
-              echo "FATAL: CONFIG_KSU_SUSFS_ENABLE_LOG=y on a do_release=true build — dmesg SUSFS logging is a detection/leak surface" | tee -a "$ABS_LOG/config-guard.log"
-              FAIL=1
-            else
-              echo "::warning::CONFIG_KSU_SUSFS_ENABLE_LOG=y (expected for bring-up; disable before a release build)"
-              echo "WARN: CONFIG_KSU_SUSFS_ENABLE_LOG=y (bring-up profile)" | tee -a "$ABS_LOG/config-guard.log"
-            fi
-          else
-            echo "OK: CONFIG_KSU_SUSFS_ENABLE_LOG not set" | tee -a "$ABS_LOG/config-guard.log"
-          fi
-          [[ "$FAIL" -eq 0 ]] || exit 1
-
-      # ── 16. ccache ────────────────────────────────────────────────────────
-      - name: Set up ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: >-
-            chimera-mk10-${{ inputs.profile }}-${{ inputs.toolchain }}-${{ env.TC_CACHE_KEY }}-${{ env.TC_IDENTITY_HASH }}-${{ github.sha }}
-          restore-keys: |
-            chimera-mk10-${{ inputs.profile }}-${{ inputs.toolchain }}-${{ env.TC_CACHE_KEY }}-${{ env.TC_IDENTITY_HASH }}-
-          max-size: ${{ env.CCACHE_MAXSIZE }}
-
-      # ── 17. Finalize config ───────────────────────────────────────────────
-      - name: Finalise kernel .config
-        working-directory: ${{ env.KERNEL_DIR }}
-        run: |
-          set -Eeuo pipefail
-          make O="$ABS_OUT" $MK_COMMON \
-            HOSTLDFLAGS="$TC_HOSTLDFLAGS" \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            olddefconfig
-          cp "$ABS_OUT/.config" "$ABS_LOG/config.built"
-          grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_SEC_RESTRICT|CONFIG_RKP|CONFIG_TIMA|CONFIG_FIVE|CONFIG_LOCALVERSION)' \
-            "$ABS_OUT/.config" | tee "$ABS_LOG/config-summary.txt"
-          FINAL_CONFIG_HASH="$(sha256sum "$ABS_OUT/.config" | cut -d' ' -f1)"
-          echo "FINAL_CONFIG_HASH=$FINAL_CONFIG_HASH" >> "$GITHUB_ENV"
-          echo "Final .config SHA-256: $FINAL_CONFIG_HASH"
-
-      # ── 18. Build Image and DTBs ──────────────────────────────────────────
-      - name: Build kernel Image and device DTBs
-        if: ${{ inputs.dry_run != true }}
-        working-directory: ${{ env.KERNEL_DIR }}
-        env:
-          ARCH: arm64
-          SUBARCH: arm64
-          KBUILD_BUILD_USER: ${{ env.BUILD_USER }}
-          KBUILD_BUILD_HOST: ${{ env.BUILD_HOST }}
-          KBUILD_BUILD_VERSION: ${{ env.BUILD_VERSION }}
-          KBUILD_BUILD_TIMESTAMP: ${{ env.KBUILD_BUILD_TIMESTAMP }}
-          CC: ccache clang
-          LD: ld.lld
-          AR: llvm-ar
-          NM: llvm-nm
-          OBJCOPY: llvm-objcopy
-          OBJDUMP: llvm-objdump
-          STRIP: llvm-strip
-          LLVM: "1"
-          LLVM_IAS: "1"
-        run: |
-          set -Eeuo pipefail
-          MAKE_ARGS=(
-            "O=$ABS_OUT" "ARCH=arm64" "CC=ccache clang" "LLVM=1" "LLVM_IAS=1"
-            "HOSTLDFLAGS=${TC_HOSTLDFLAGS}"
-            "LD=ld.lld" "AR=llvm-ar" "NM=llvm-nm" "OBJCOPY=llvm-objcopy" "OBJDUMP=llvm-objdump" "STRIP=llvm-strip"
-            "CLANG_TRIPLE=aarch64-linux-gnu-" "CROSS_COMPILE=aarch64-linux-gnu-" "CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
-            "-j$(nproc)"
-            "LOCALVERSION=${BRAND}"
-            "KCFLAGS=${CHIMERA_KCFLAGS}"
-            "KBUILD_LDFLAGS=${CHIMERA_KBUILD_LDFLAGS}"
-          )
-          make "${MAKE_ARGS[@]}" Image vmlinux dtbs 2>&1 | tee "$ABS_LOG/build.log"
-          {
-            echo "Build identity: $KERNEL_IDENTITY"
-            echo "Kernel release: $KERNEL_RELEASE"
-            echo "KCFLAGS: $CHIMERA_KCFLAGS"
-            echo "KCFLAGS SHA-256: $KCFLAGS_HASH"
-            echo "KBUILD_LDFLAGS: $CHIMERA_KBUILD_LDFLAGS"
-          } | tee "$ABS_LOG/build-flags.txt"
-
-      # ── 18b. Build metadata consistency ───────────────────────────────────
-      # Checks that the recorded flags/identity match what the build step was
-      # given. It does not prove the flags reached the compiler (that would need V=1 output).
-      - name: Verify build identity and KCFLAGS
-        if: ${{ inputs.dry_run != true }}
-        run: |
-          set -Eeuo pipefail
-          [[ -n "$CHIMERA_KCFLAGS" && -n "$KCFLAGS_HASH" ]] || { echo "FATAL: KCFLAGS or its hash is empty" >&2; exit 1; }
-          ACTUAL_HASH="$(printf '%s\n' "$CHIMERA_KCFLAGS" | sha256sum | cut -d' ' -f1)"
-          [[ "$ACTUAL_HASH" == "$KCFLAGS_HASH" ]] || { echo "FATAL: KCFLAGS hash mismatch ($KCFLAGS_HASH vs $ACTUAL_HASH)" >&2; exit 1; }
-          grep -Fq "KCFLAGS: $CHIMERA_KCFLAGS" "$ABS_LOG/build-flags.txt" || { echo "FATAL: build metadata lacks the expected KCFLAGS" >&2; exit 1; }
-          grep -Fq "Build identity: $KERNEL_IDENTITY" "$ABS_LOG/build-flags.txt" || { echo "FATAL: build identity missing from build metadata" >&2; exit 1; }
-          echo "PASS: kernel identity and KCFLAGS metadata consistent"
-
-      # ── 19. vmlinux xxksu/SUSFS symbol guard ──────────────────────────────
-      # ksu_lsm_hook_init is `static __init` with a single caller, so -O2 inlines it
-      # and no symbol exists (run 35862553362 failed on it). Symbols below have
-      # their address taken (LSM slot, kthread_run, initcall table) and cannot be inlined away.
-      #   FATAL (observed in run 35862553362): kernelsu_init, susfs_is_inode_sus_path,
-      #     ksu_task_fix_setuid (needs LSM_SECURITY_HOOKS=y)
-      #   WARN only — chosen from source, NOT observed in a built vmlinux
-      #   (UNVERIFIED, REQUIRES CONFIRMATION): ksu_inode_rename,
-      #     ksu_bprm_committing_creds (+ KSU_FEATURE_SULOG=y),
-      #     ksu_syscall_table_restore (TAMPER_SYSCALL_TABLE=y)
-      # On any miss, every ksu_/susfs_/kernelsu symbol found is printed. Matching
-      # tolerates an LTO-style ".llvm.<n>" suffix.
-      - name: Guard pass — verify xxksu/SUSFS symbols
-        if: ${{ inputs.dry_run != true }}
-        working-directory: ${{ env.KERNEL_DIR }}
-        run: |
-          set -Eeuo pipefail
-          VMLINUX="$ABS_OUT/vmlinux"
-          CFG="$ABS_OUT/.config"
-          [[ -f "$VMLINUX" ]] || { echo "FATAL: vmlinux not found" >&2; exit 1; }
-          if   [[ -x "$ABS_TC/bin/llvm-nm" ]]; then NM="$ABS_TC/bin/llvm-nm"
-          elif command -v llvm-nm >/dev/null 2>&1; then NM=llvm-nm
-          else NM=nm; fi
-          "$NM" "$VMLINUX" > "$ABS_LOG/vmlinux-symbols.log" 2>&1 || true
-          REQUIRED=(kernelsu_init susfs_is_inode_sus_path)
-          EXPECTED=()
-          if grep -qx 'CONFIG_KSU_LSM_SECURITY_HOOKS=y' "$CFG"; then
-            REQUIRED+=(ksu_task_fix_setuid)
-            EXPECTED+=(ksu_inode_rename)
-            grep -qx 'CONFIG_KSU_FEATURE_SULOG=y' "$CFG" && EXPECTED+=(ksu_bprm_committing_creds)
-          fi
-          grep -qx 'CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' "$CFG" && EXPECTED+=(ksu_syscall_table_restore)
-          have_sym() { grep -qE "^[0-9a-fA-F]+ [A-Za-z] ${1}(\.llvm\.[0-9]+)?$" "$ABS_LOG/vmlinux-symbols.log"; }
-          FAIL=0; WARN=0
-          for sym in "${REQUIRED[@]}"; do
-            if have_sym "$sym"; then echo "OK: $sym"; else echo "FATAL: missing symbol: $sym"; FAIL=1; fi
-          done
-          for sym in "${EXPECTED[@]}"; do
-            if have_sym "$sym"; then echo "OK (observed): $sym"
-            else echo "::warning::expected symbol not found in vmlinux: $sym (UNVERIFIED guard entry — see symbol list)"; WARN=1; fi
-          done
-          if [[ "$FAIL" -ne 0 || "$WARN" -ne 0 ]]; then
-            echo "ksu_/susfs_/kernelsu symbols present in vmlinux:"
-            grep -E ' (ksu_|susfs_|kernelsu)' "$ABS_LOG/vmlinux-symbols.log" | sed -n 1,80p || true
-          fi
-          [[ "$FAIL" -eq 0 ]] || exit 1
-
-      # ── 20. Assemble legacy Samsung dtb.img ───────────────────────────────
-      # UNVERIFIED — REQUIRES CONFIRMATION: raw `cat` of the DTBs as the layout the
-      # star2lte bootloader / AK3 expects (carried over from Mk9).
-      - name: Assemble dtb.img from star2lte device DTBs
-        if: ${{ inputs.dry_run != true }}
-        working-directory: ${{ env.KERNEL_DIR }}
-        run: |
-          set -Eeuo pipefail
-          ART_DIR="$GITHUB_WORKSPACE/artifacts"
-          mkdir -p "$ART_DIR"
-          mapfile -t DTB_FILES < <(find "$ABS_OUT/arch/arm64/boot/dts/exynos" -maxdepth 1 -iname '*star2lte*.dtb' 2>/dev/null | sort)
-          if [[ ${#DTB_FILES[@]} -eq 0 ]]; then
-            echo "WARN: no star2lte-specific .dtb found; falling back to all .dtb files" | tee -a "$ABS_LOG/dtb-assemble.log"
-            mapfile -t DTB_FILES < <(find "$ABS_OUT/arch/arm64/boot/dts" -iname '*.dtb' 2>/dev/null | sort)
-          fi
-          if [[ ${#DTB_FILES[@]} -eq 0 ]]; then
-            echo "FATAL: no .dtb files produced under $ABS_OUT/arch/arm64/boot/dts" >&2
-            find "$ABS_OUT/arch/arm64/boot/dts" -type f 2>/dev/null >&2 || true
-            exit 1
-          fi
-          echo "DTB file(s):" | tee -a "$ABS_LOG/dtb-assemble.log"
-          printf '  %s\n' "${DTB_FILES[@]}" | tee -a "$ABS_LOG/dtb-assemble.log"
-          cat "${DTB_FILES[@]}" > "$ART_DIR/dtb.img"
-          [[ -s "$ART_DIR/dtb.img" ]] || { echo "FATAL: dtb.img was not created or is empty" >&2; exit 1; }
-          echo "dtb.img size: $(stat -c%s "$ART_DIR/dtb.img") bytes" | tee -a "$ABS_LOG/dtb-assemble.log"
-          cp "${DTB_FILES[@]}" "$ART_DIR/" 2>/dev/null || true
-          echo "ART_DIR=$ART_DIR" >> "$GITHUB_ENV"
-
-      # ── 20a. Actual kernel release ────────────────────────────────────────
-      - name: Capture actual kernel release
-        if: ${{ inputs.dry_run != true }}
-        working-directory: ${{ env.KERNEL_DIR }}
-        run: |
-          set -Eeuo pipefail
-          ACTUAL_RELEASE="$(make --no-print-directory O="$ABS_OUT" $MK_COMMON HOSTLDFLAGS="$TC_HOSTLDFLAGS" kernelrelease | tail -n1)"
-          [[ -n "$ACTUAL_RELEASE" ]] || { echo "FATAL: kernelrelease returned empty output" >&2; exit 1; }
-          [[ "$ACTUAL_RELEASE" != *$'\n'* ]] || { echo "FATAL: kernelrelease output has embedded newlines" >&2; exit 1; }
-          echo "ACTUAL_KERNEL_RELEASE=$ACTUAL_RELEASE" >> "$GITHUB_ENV"
-          echo "Actual kernel release: $ACTUAL_RELEASE"
-
-      # ── 20b. Identity-aware anykernel.sh ──────────────────────────────────
-      # device.name* / supported.versions / BLOCK are carried over from Mk9 and NOT
-      # re-verified against the star2lte boot layout (UNVERIFIED — REQUIRES CONFIRMATION).
-      # Symbol list mirrors the vmlinux guard.
-      - name: Generate identity-aware anykernel.sh
-        if: ${{ inputs.dry_run != true }}
-        run: |
-          set -Eeuo pipefail
-          CLANG_SAFE="${CLANG_VERSION//\'/}"   # a single quote would end the properties() string
-          cat > "$GITHUB_WORKSPACE/anykernel.sh" <<AK3SH
-          #!/usr/bin/env bash
-          #
-          # AnyKernel3 — Project Chimera Mk10 (xxksu + SUSFS v2.3.0)
-          #
-          # Kernel identity:
-          #   Name:                    ${KERNEL_NAME}
-          #   Version:                 ${KERNEL_VERSION}
-          #   Release (expected / actual): ${KERNEL_RELEASE} / ${ACTUAL_KERNEL_RELEASE}
-          #   Device:                  ${KERNEL_DEVICE}
-          #   Platform:                ${KERNEL_PLATFORM}
-          #   Profile:                 ${PROFILE}
-          #   Toolchain:               ${TOOLCHAIN}
-          #   Compiler:                ${CLANG_SAFE}
-          #   uname:                   ${UNAME_PREVIEW}
-          #   Identity string:         ${KERNEL_IDENTITY}
-          #
-          # Source provenance:
-          #   Base repo:               ${BASE_REPO}
-          #   Base commit:             ${BASE_COMMIT}
-          #   xxksu (KernelSU) commit: ${KSU_GIT_VERSION}
-          #   Chimera overlay:         ${CHIMERA_REPO} @ ${CHIMERA_SHA}
-          #
-          # Build:
-          #   Timestamp:               ${KBUILD_BUILD_TIMESTAMP}
-          #   KCFLAGS:                 ${CHIMERA_KCFLAGS}
-          #   KBUILD_LDFLAGS:          ${CHIMERA_KBUILD_LDFLAGS}
-          #   KCFLAGS SHA-256:         ${KCFLAGS_HASH}
-          #   Final config SHA-256:    ${FINAL_CONFIG_HASH}
-          #
-          # xxksu/SUSFS symbols verified present in vmlinux (self-hooking fork —
-          # no manual call-site patches to fs/exec.c et al.):
-          #   kernelsu_init, susfs_is_inode_sus_path, ksu_task_fix_setuid
-          #
-          properties() { '
-          kernel.string=${UNAME_PREVIEW} ${KERNEL_IDENTITY} by AegisDevLabs | compiler=${CLANG_SAFE} | cfg_sha256=${FINAL_CONFIG_HASH:0:12} | base=${BASE_COMMIT:0:8} | ksu=${KSU_GIT_VERSION}
-          do.devicecheck=1
-          do.modules=0
-          do.systemless=1
-          do.cleanup=1
-          do.cleanuponabort=0
-          device.name1=star2lte
-          device.name2=star2ltexx
-          device.name3=SM-G965F
-          device.name4=SM-G965U
-          device.name5=SM-G965N
-          supported.versions=9-17
-          '; }
-          BLOCK=/dev/block/by-name/BOOT
-          IS_SLOT_DEVICE=0
-          RAMDISK_COMPRESSION=auto
-          PATCH_VBMETA_FLAG=auto
-
-          . tools/ak3-core.sh
-
-          dump_boot
-          write_boot
-          AK3SH
-          chmod +x "$GITHUB_WORKSPACE/anykernel.sh"
-          { echo "AnyKernel3 identity:"; sed -n '1,40p' "$GITHUB_WORKSPACE/anykernel.sh"; } | tee "$ABS_LOG/anykernel-identity.txt"
-
-      # ── 21. Package Image ─────────────────────────────────────────────────
-      - name: Package Image
-        if: ${{ inputs.dry_run != true }}
-        id: package-image
-        run: |
-          set -Eeuo pipefail
-          ART_DIR="$GITHUB_WORKSPACE/artifacts"
-          mkdir -p "$ART_DIR"
-          IMG="$ABS_OUT/arch/arm64/boot/Image"
-          [[ -f "$IMG" ]] || { echo "FATAL: Image not found at $IMG" >&2; exit 1; }
-          cp "$IMG" "$ART_DIR/Image"
-          BUILD_TAG="chimera-mk10-${PROFILE}-${TOOLCHAIN}-$(date -u +%Y%m%dT%H%M%SZ)-${BASE_COMMIT:0:8}"
-          echo "BUILD_TAG=$BUILD_TAG" >> "$GITHUB_ENV"
-          echo "ART_DIR=$ART_DIR" >> "$GITHUB_ENV"
-          echo "image_path=$ART_DIR/Image" >> "$GITHUB_OUTPUT"
-          echo "dtb_path=$ART_DIR/dtb.img" >> "$GITHUB_OUTPUT"
-
-      # ── 21b. SHA-256 manifest (built with jq) ─────────────────────────────
-      - name: Generate build manifest and SHA-256SUMS
-        if: ${{ inputs.dry_run != true }}
-        run: |
-          set -Eeuo pipefail
-          ART_DIR="$GITHUB_WORKSPACE/artifacts"
-          ( cd "$ART_DIR" && sha256sum Image dtb.img > SHA256SUMS )
-          [[ -s "$ART_DIR/SHA256SUMS" ]] || { echo "FATAL: SHA256SUMS was not generated or is empty" >&2; exit 1; }
-          IMAGE_SHA256="$(cd "$ART_DIR" && sha256sum Image | cut -d' ' -f1)"
-          DTB_SHA256="$(cd "$ART_DIR" && sha256sum dtb.img | cut -d' ' -f1)"
+          DEFAULT_CC="unchanged"
+          [[ "$IN_ENABLE_BBR" == "true" ]] && DEFAULT_CC="bbr"
           jq -n \
-            --arg build_tag "$BUILD_TAG" --arg run_id "$GITHUB_RUN_ID" \
-            --arg profile "$PROFILE" --arg toolchain "$TOOLCHAIN" \
-            --arg chimera_repo "$CHIMERA_REPO" --arg chimera_ref "$CHIMERA_REF" --arg chimera_sha "$CHIMERA_SHA" \
-            --arg base_repo "$BASE_REPO" --arg base_req "$IN_BASE_REF" --arg base_act "$BASE_COMMIT" \
-            --arg ksu_req "$IN_KSU_COMMIT" --arg ksu_act "$(cat "$ABS_LOG/ksu-commit.txt")" \
-            --arg tc_cache "$TC_CACHE_KEY" --arg clang "$CLANG_VERSION" --arg tc_hash "$TC_IDENTITY_HASH" \
-            --arg k_name "$KERNEL_NAME" --arg k_ver "$KERNEL_VERSION" \
-            --arg k_exp "$KERNEL_RELEASE" --arg k_act "$ACTUAL_KERNEL_RELEASE" \
-            --arg device "$KERNEL_DEVICE" --arg platform "$KERNEL_PLATFORM" --arg uname "$UNAME_PREVIEW" \
-            --arg kcflags "$CHIMERA_KCFLAGS" --arg ldflags "$CHIMERA_KBUILD_LDFLAGS" \
-            --arg kcflags_sha "$KCFLAGS_HASH" --arg identity "$KERNEL_IDENTITY" \
-            --arg cfg_sha "$FINAL_CONFIG_HASH" \
-            --arg img_sha "$IMAGE_SHA256" --arg dtb_sha "$DTB_SHA256" \
+            --arg kernel_commit "$KERNEL_COMMIT" \
+            --arg ksu_commit "$KSU_SUBMODULE_SHA" \
+            --arg kernel_uapi "$KERNEL_UAPI_VERSION" \
+            --arg kernel_uapi_src "${KERNEL_UAPI_FILE}:${KERNEL_UAPI_SYMBOL}" \
+            --arg manager_source "$IN_MANAGER_SOURCE" \
+            --arg manager_ref "$IN_MANAGER_REF" \
+            --arg manager_prov "$MANAGER_PROVENANCE" \
+            --arg manager_uapi "$MANAGER_UAPI_VERSION" \
+            --arg manager_uapi_src "$MANAGER_UAPI_FILE" \
+            --arg manager_apk "$MANAGER_APK_NAME" \
+            --arg manager_pkg "$MANAGER_PACKAGE" \
+            --arg manager_vc "$MANAGER_VERSION_CODE" \
+            --arg toolchain "$TOOLCHAIN_LABEL" \
+            --arg clang "$CLANG_VERSION" \
+            --arg defconfig "$DEFCONFIG" \
+            --arg device "$DEVICE" \
+            --arg brand "$IN_BRAND" \
+            --arg build_date "$IN_BUILD_DATE" \
+            --arg hook "$HOOK_SYMBOL" \
+            --arg bbr "$IN_ENABLE_BBR" \
+            --arg cc "$DEFAULT_CC" \
+            --arg sd "$IN_ENABLE_SCHED_DEBUG" \
+            --arg ss "$IN_ENABLE_SCHED_DEBUG" \
+            --arg dropped "${DROPPED_SYMBOLS:-}" \
+            --arg dtb "$DTB_NOTE" \
             '{
-              build_tag: $build_tag, run_id: $run_id, profile: $profile, toolchain: $toolchain,
-              source: {
-                chimera_repo: $chimera_repo, chimera_ref: $chimera_ref, chimera_sha: $chimera_sha,
-                base_repo: $base_repo, base_ref_requested: $base_req, base_commit_actual: $base_act,
-                ksu_commit_requested: $ksu_req, ksu_commit_actual: $ksu_act,
-                ksu_fork: "xxksu (gavdoc38/KernelSU.git)"
+              kernel: {
+                repo: "gavdoc38/android_kernel_samsung_exynos9810",
+                commit: $kernel_commit,
+                ksu_submodule_commit: $ksu_commit,
+                uapi_version: $kernel_uapi,
+                uapi_source: $kernel_uapi_src,
+                hook_method: $hook
               },
-              toolchain_identity: {requested: $toolchain, cache_key: $tc_cache, clang_version: $clang, identity_hash: $tc_hash},
-              kernel_identity: {
-                name: $k_name, version: $k_ver, expected_release: $k_exp, actual_release: $k_act,
-                device: $device, platform: $platform, uname_preview: $uname,
-                kcflags: $kcflags, kbuild_ldflags: $ldflags, kcflags_sha256: $kcflags_sha,
-                identity_string: $identity
+              manager: {
+                source: $manager_source,
+                ref: $manager_ref,
+                provenance: $manager_prov,
+                uapi_version: $manager_uapi,
+                uapi_source: $manager_uapi_src,
+                apk: $manager_apk,
+                package: $manager_pkg,
+                version_code: $manager_vc
               },
-              config: {final_config_sha256: $cfg_sha},
-              artifacts: {"Image": ("sha256:" + $img_sha), "dtb.img": ("sha256:" + $dtb_sha)}
-            }' > "$ART_DIR/manifest.json"
-          echo "Manifest:"; cat "$ART_DIR/manifest.json"
-          echo "SHA256SUMS:"; cat "$ART_DIR/SHA256SUMS"
+              build: {
+                toolchain: $toolchain,
+                clang: $clang,
+                defconfig: $defconfig,
+                device: $device,
+                brand: $brand,
+                build_date: $build_date,
+                dtb_selection: $dtb,
+                fragment_symbols_dropped: ($dropped | split(" ") | map(select(. != "")))
+              },
+              features: {
+                bbr_enabled: ($bbr == "true"),
+                default_tcp_congestion_control: $cc,
+                sched_debug_enabled: ($sd == "true"),
+                schedstats_enabled: ($ss == "true")
+              }
+            }' > "$ARTIFACT_DIR/manifest.json"
+          jq -e . "$ARTIFACT_DIR/manifest.json" >/dev/null
+          ( cd "$ARTIFACT_DIR" && sha256sum "$KERNEL_ZIP_NAME" "$MANAGER_APK_NAME" > SHA256SUMS )
+          [[ -s "$ARTIFACT_DIR/SHA256SUMS" ]] || { echo "::error::SHA256SUMS not generated"; exit 1; }
+          cat "$ARTIFACT_DIR/manifest.json"
+          cat "$ARTIFACT_DIR/SHA256SUMS"
 
-      # ── 21c. AnyKernel3 flashable ZIP ─────────────────────────────────────
-      - name: Package AnyKernel3 flashable ZIP
-        if: ${{ inputs.dry_run != true }}
-        id: package-anykernel
-        run: |
-          set -Eeuo pipefail
-          ART_DIR="$GITHUB_WORKSPACE/artifacts"
-          AK3_DIR="${AK3_DIR:?AK3_DIR not set}"
-          [[ -d "$AK3_DIR" ]] || { echo "FATAL: AnyKernel3 directory not found at $AK3_DIR" >&2; exit 1; }
-          [[ -f "$GITHUB_WORKSPACE/anykernel.sh" ]] || { echo "FATAL: generated anykernel.sh not found" >&2; exit 1; }
-          cp "$GITHUB_WORKSPACE/anykernel.sh" "$AK3_DIR/anykernel.sh"
-          ZIP_NAME="${BUILD_TAG}-AnyKernel3.zip"
-          ZIP_PATH="$ART_DIR/$ZIP_NAME"
-          rm -f "$AK3_DIR/Image" "$AK3_DIR/dtb" "$AK3_DIR/Image.gz-dtb" "$ZIP_PATH"
-          COMBINED="$ABS_OUT/arch/arm64/boot/Image.gz-dtb"
-          SPLIT_IMAGE="$ART_DIR/Image"
-          SPLIT_DTB="$ART_DIR/dtb.img"
-          if [[ -f "$COMBINED" ]]; then
-            echo "Found combined kernel payload: $COMBINED"
-            cp "$COMBINED" "$AK3_DIR/Image.gz-dtb"
-            echo "ak3_kernel_payload=Image.gz-dtb" >> "$GITHUB_OUTPUT"
-          elif [[ -f "$SPLIT_IMAGE" ]]; then
-            cp "$SPLIT_IMAGE" "$AK3_DIR/Image"
-            if [[ -f "$SPLIT_DTB" ]]; then
-              cp "$SPLIT_DTB" "$AK3_DIR/dtb"
-              echo "ak3_kernel_payload=Image + dtb" >> "$GITHUB_OUTPUT"
-            else
-              echo "WARN: $SPLIT_DTB not present — packaging Image only" | tee -a "$ABS_LOG/anykernel-package.log"
-              echo "ak3_kernel_payload=Image only" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "FATAL: no valid kernel payload found" >&2
-            exit 1
-          fi
-          ( cd "$AK3_DIR" && zip -r9 "$ZIP_PATH" . -x ".git/*" ".github/*" "README.md" )
-          [[ -s "$ZIP_PATH" ]] || { echo "FATAL: $ZIP_PATH was not created or is empty" >&2; exit 1; }
-          echo "AnyKernel3 zip: $ZIP_PATH ($(stat -c%s "$ZIP_PATH") bytes)"
-          echo "anykernel_zip_path=$ZIP_PATH" >> "$GITHUB_OUTPUT"
-
-      # ── 22-23c. Upload artifacts ──────────────────────────────────────────
-      - name: Upload Image artifact
-        if: ${{ inputs.dry_run != true }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: chimera-mk10-Image-${{ inputs.profile }}-${{ inputs.toolchain }}-${{ github.run_id }}
-          path: ${{ steps.package-image.outputs.image_path }}
-          if-no-files-found: error
-
-      - name: Upload dtb artifact
-        if: ${{ inputs.dry_run != true }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: chimera-mk10-dtb-${{ inputs.profile }}-${{ inputs.toolchain }}-${{ github.run_id }}
-          path: |
-            ${{ env.ART_DIR }}/dtb.img
-            ${{ env.ART_DIR }}/*.dtb
-          if-no-files-found: error
-
-      - name: Upload manifest artifact
-        if: ${{ inputs.dry_run != true }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: chimera-mk10-manifest-${{ inputs.profile }}-${{ inputs.toolchain }}-${{ github.run_id }}
-          path: |
-            ${{ env.ART_DIR }}/manifest.json
-            ${{ env.ART_DIR }}/SHA256SUMS
-          if-no-files-found: error
-
-      - name: Upload AnyKernel3 flashable ZIP
-        if: ${{ inputs.dry_run != true }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: chimera-mk10-AnyKernel3-${{ inputs.profile }}-${{ inputs.toolchain }}-${{ github.run_id }}
-          path: ${{ steps.package-anykernel.outputs.anykernel_zip_path }}
-          if-no-files-found: error
-
-      # ── 24. Release ───────────────────────────────────────────────────────
-      - name: Create GitHub Release
-        if: ${{ inputs.do_release == true && inputs.dry_run != true }}
+      # ── PHASE 16 — optional release ───────────────────────────────────────
+      - name: Phase 16 — draft prerelease
+        if: inputs.do_release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.BUILD_TAG }}
-          name: "Chimera Mk10 — ${{ inputs.profile }} / ${{ inputs.toolchain }}"
+          tag_name: ${{ env.KERNEL_ZIP_NAME }}
+          name: "Exynos9810 ${{ env.DEVICE }} xxksu+SUSFS (${{ env.TOOLCHAIN_LABEL }})"
+          draft: true
+          prerelease: true
           body: |
-            ## Chimera Mk10 — gavdoc38 xxksu + SUSFS v2.3.0 Base Build
             | Field | Value |
             |---|---|
-            | Base repo | `${{ inputs.base_repo }}` |
-            | Base commit | `${{ env.BASE_COMMIT }}` |
-            | xxksu (KernelSU) | `${{ env.KSU_GIT_VERSION }}` |
-            | Chimera overlay | `${{ inputs.chimera_repo }}` @ `${{ env.CHIMERA_SHA }}` |
-            | Profile | `${{ inputs.profile }}` |
-            | Toolchain | `${{ inputs.toolchain }}` |
-            | Compiler | `${{ env.CLANG_VERSION }}` |
-            | Final config SHA-256 | `${{ env.FINAL_CONFIG_HASH }}` |
-            | Kernel identity | `${{ env.KERNEL_IDENTITY }}` |
-            | Kernel release (expected / actual) | `${{ env.KERNEL_RELEASE }}` / `${{ env.ACTUAL_KERNEL_RELEASE }}` |
-            | KCFLAGS | `${{ env.CHIMERA_KCFLAGS }}` |
-            | KBUILD_LDFLAGS | `${{ env.CHIMERA_KBUILD_LDFLAGS }}` |
-            | KCFLAGS SHA-256 | `${{ env.KCFLAGS_HASH }}` |
-            | uname | `${{ env.UNAME_PREVIEW }}` |
+            | Device | `${{ env.DEVICE }}` |
+            | Defconfig | `${{ env.DEFCONFIG }}` |
+            | Toolchain | `${{ env.TOOLCHAIN_LABEL }}` (`${{ env.CLANG_VERSION }}`) |
+            | Brand | `${{ inputs.brand }}` |
+            | Build date | `${{ inputs.build_date }}` |
+            | Kernel commit | `${{ env.KERNEL_COMMIT }}` |
+            | xxKSU commit | `${{ env.KSU_SUBMODULE_SHA }}` |
+            | UAPI version | `${{ env.KERNEL_UAPI_VERSION }}` |
+            | Manager APK | `${{ env.MANAGER_APK_NAME }}` (${{ env.MANAGER_PROVENANCE }}, version `${{ env.MANAGER_VERSION_NAME }}`) |
+            | Root stack | xxksu + SUSFS |
 
-            ### Changelog
-            - Base: gavdoc38 `lineage-24.0-xxksu3-susfs2` (xxksu + SUSFS v2.3.0 in-tree); xxksu submodule pinned to `${{ env.KSU_GIT_VERSION }}`.
-            - Chimera overlay applied from `${{ inputs.chimera_repo }}` @ `${{ env.CHIMERA_SHA }}`; all overlay markers verified.
-            - No manual KernelSU hook call-sites; xxksu hooks itself at runtime (syscall table + LSM hooks).
-            - Build-fatal guards on the SUSFS mount/path/map/kstat/uname/cmdline/open-redirect/memfd/symbol-hide options.
-            - vmlinux guard checks `kernelsu_init`, `susfs_is_inode_sus_path`, `ksu_task_fix_setuid`.
-            - Packaged as an AnyKernel3 ZIP; `Image`, `dtb.img`, `manifest.json` and `SHA256SUMS` attached separately.
-            - Not verified: boot, root function and detection resistance on-device.
+            Android 17 compatibility here means building the modified Exynos 9810 vendor
+            kernel for potential use with a compatible LineageOS 24 userspace. Runtime
+            compatibility requires physical-device testing.
 
-            xxksu/SUSFS symbols verified in vmlinux (self-hooking fork — no manual
-            patches to fs/exec.c/fs/open.c/fs/stat.c/kernel/sys.c):
-            - kernelsu_init
-            - susfs_is_inode_sus_path
-            - ksu_task_fix_setuid
+            ${{ inputs.enable_sched_debug == true && 'Scheduler debug and statistics add runtime overhead. This build is intended for diagnostics, not as a performance release.' || '' }}
 
-            See SHA256SUMS / manifest.json for exact artifact hashes and build provenance.
+            BBR: `${{ inputs.enable_bbr }}` · hook method: `${{ env.HOOK_SYMBOL }}` · DTB: `${{ env.DTB_NOTE }}`
+
+            Hashes and full provenance are in SHA256SUMS and manifest.json.
           files: |
-            ${{ steps.package-image.outputs.image_path }}
-            ${{ steps.package-image.outputs.dtb_path }}
-            ${{ steps.package-anykernel.outputs.anykernel_zip_path }}
-            ${{ env.ART_DIR }}/manifest.json
-            ${{ env.ART_DIR }}/SHA256SUMS
-          draft: false
-          prerelease: false
+            ${{ env.ARTIFACT_DIR }}/${{ env.KERNEL_ZIP_NAME }}
+            ${{ env.ARTIFACT_DIR }}/${{ env.MANAGER_APK_NAME }}
+            ${{ env.ARTIFACT_DIR }}/SHA256SUMS
+            ${{ env.ARTIFACT_DIR }}/manifest.json
 
-      # ── 25. Upload logs ───────────────────────────────────────────────────
-      - name: Upload build logs
+      # ── artifacts and logs ────────────────────────────────────────────────
+      - name: Upload kernel ZIP, manager APK, checksums and manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: exynos9810-${{ env.DEVICE }}-${{ env.TOOLCHAIN_LABEL }}-${{ github.run_id }}
+          path: |
+            ${{ env.ARTIFACT_DIR }}/**
+          if-no-files-found: error
+
+      - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chimera-mk10-logs-${{ github.run_id }}
-          path: ${{ env.ABS_LOG }}/**
+          name: exynos9810-logs-${{ github.run_id }}
+          path: ${{ env.LOG_DIR }}/**
           if-no-files-found: warn
