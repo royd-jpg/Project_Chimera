@@ -34,7 +34,7 @@
 #   * that KSU_EXPECTED_HASH is the SHA-256 of the manager signing certificate
 #     (enforce_manager_signature=false bypasses the gate with a warning)
 #   * cross 0.2.5 is the version the xxKSU justfile expects
-#   * the default manager_apk_url is derived from the v3.5.0 tag and asset name
+#   * the default manager_apk_url is derived from the v3.6.0 tag and asset name
 #   * kernel-only swap (stock DTB kept) on all three devices
 #   * third-party actions are pinned by tag, not commit SHA
 # ============================================================================
@@ -96,7 +96,7 @@ on:
         default: download-release
 
       manager_ref:
-        description: "download-release: release tag (default v3.5.0). build-from-source: 40-hex xxKSU commit."
+        description: "download-release: release tag (default v3.6.0). build-from-source: 40-hex xxKSU commit."
         required: true
         type: string
         default: "v3.6.0"
@@ -537,7 +537,7 @@ jobs:
           fi
           echo "UAPI v$VAL from $FILE ($SYM)"
           case "$VAL" in
-            4|5|6) : ;;
+            4|5|6|7) : ;;
             *) echo "::error::unexpected UAPI value $VAL"; exit 1 ;;
           esac
           {
@@ -1004,16 +1004,31 @@ jobs:
           EXPECT_PKG="$(sed -nE 's/^KSU_PACKAGE_NAME[[:space:]]*:?=[[:space:]]*([A-Za-z0-9._]+).*/\1/p' "$KSU_DIR/kernel/Makefile" | sed -n 1p)"
           EXPECT_HASH="$(sed -nE 's/^KSU_EXPECTED_HASH[[:space:]]*:?=[[:space:]]*([0-9a-fA-F]+).*/\1/p' "$KSU_DIR/kernel/Makefile" | sed -n 1p | tr 'A-F' 'a-f')"
           CERT="$("$APKSIGNER" verify --print-certs "$APK" 2>&1 | sed -nE 's/.*certificate SHA-256 digest: ([0-9a-fA-F]+).*/\1/p' | sed -n 1p | tr 'A-F' 'a-f')"
+
+          # kernel/manager/apk_sign.c accepts more than KSU_EXPECTED_HASH:
+          # dummy.keystore, official KernelSU, KOWX712 and midori01.
+          ALLOWED_HASHES=(
+            "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549"
+            "c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6"
+            "484fcba6e6c43b1fb09700633bf2fb4758f13cb0b2f4457b80d075084b26c588"
+            "b9ee6759de4794f954883458b722b97ae6527cb7709a051db9a2348c0eea1e42"
+          )
+          if [[ -n "$EXPECT_HASH" ]]; then ALLOWED_HASHES+=("$EXPECT_HASH"); fi
+
           echo "kernel expects package=${EXPECT_PKG:-?}"
-          echo "kernel expects cert sha256=${EXPECT_HASH:-?}"
-          echo "APK signing cert sha256   =${CERT:-?}"
+          echo "kernel accepts cert sha256s: ${ALLOWED_HASHES[*]}"
+          echo "APK signing cert sha256     =${CERT:-?}"
 
           GATE_FAIL=0
+          HASH_OK=0
+          for h in "${ALLOWED_HASHES[@]}"; do
+            [[ -n "$CERT" && "$CERT" == "$h" ]] && HASH_OK=1
+          done
           [[ -n "$EXPECT_PKG" && "$PKG" == "$EXPECT_PKG" ]] || { echo "::error::manager package '$PKG' != kernel KSU_PACKAGE_NAME '${EXPECT_PKG:-?}'"; GATE_FAIL=1; }
-          [[ -n "$EXPECT_HASH" && -n "$CERT" && "$CERT" == "$EXPECT_HASH" ]] || { echo "::error::manager signing certificate does not match kernel KSU_EXPECTED_HASH"; GATE_FAIL=1; }
+          [[ "$HASH_OK" -eq 1 ]] || { echo "::error::manager signing certificate is not in the kernel's accepted manager allowlist"; GATE_FAIL=1; }
           if [[ "$GATE_FAIL" -ne 0 ]]; then
             if [[ "$IN_ENFORCE_SIG" == "true" ]]; then
-              echo "::error::the kernel would reject this manager. Use a release-signed APK (download-release) or set enforce_manager_signature=false knowingly."
+              echo "::error::the kernel would reject this manager. Use the matching release APK or a manager signed with an accepted key."
               exit 1
             fi
             echo "::warning::signature/package gate FAILED but enforce_manager_signature=false; root will likely not work with this APK"
@@ -1049,7 +1064,7 @@ jobs:
             exit 1
           fi
           case "$KERNEL_UAPI_VERSION" in
-            4|5|6) echo "PASS: both sides are UAPI v$KERNEL_UAPI_VERSION" ;;
+            4|5|6|7) echo "PASS: both sides are UAPI v$KERNEL_UAPI_VERSION" ;;
             *) echo "::error::unhandled UAPI version $KERNEL_UAPI_VERSION"; exit 1 ;;
           esac
 
