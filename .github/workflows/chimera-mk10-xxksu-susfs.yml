@@ -1068,7 +1068,7 @@ jobs:
             *) echo "::error::unhandled UAPI version $KERNEL_UAPI_VERSION"; exit 1 ;;
           esac
 
-      # -- PHASE 14 - AnyKernel3 (kernel swap only, stock DTB untouched) ------
+      # -- PHASE 14 - AnyKernel3 (raw Image swap; installed ramdisk/DTBH untouched) ---
       - name: Phase 14a - stage AnyKernel3 at an exact commit
         run: |
           set -Eeuo pipefail
@@ -1088,74 +1088,146 @@ jobs:
           git -C "$AKSRC" checkout -q --detach FETCH_HEAD
           [[ "$(git -C "$AKSRC" rev-parse HEAD)" == "$REF" ]] || { echo "::error::AnyKernel3 checkout does not match $REF"; exit 1; }
           echo "AnyKernel3 @ $REF" | tee "$LOG_DIR/anykernel3-commit.txt"
-          for f in META-INF tools modules patch ramdisk LICENSE; do
+          # tools/ carries magiskboot and busybox; modules/patch/ramdisk are template dirs
+          # whose contents setup_ak() deletes, so only META-INF, tools and LICENSE ship.
+          for f in META-INF tools LICENSE; do
             [[ -e "$AKSRC/$f" ]] || { echo "::error::AnyKernel3 upstream lacks '$f'"; exit 1; }
             cp -a "$AKSRC/$f" "$STAGE/"
           done
-          [[ -f "$STAGE/tools/ak3-core.sh" ]] || { echo "::error::tools/ak3-core.sh missing"; exit 1; }
-          [[ -f "$STAGE/META-INF/com/google/android/update-binary" ]] || { echo "::error::update-binary missing"; exit 1; }
-          IMG="$KERNEL_ABS/arch/arm64/boot/Image.gz"
+          for f in tools/ak3-core.sh tools/magiskboot tools/busybox META-INF/com/google/android/update-binary; do
+            [[ -f "$STAGE/$f" ]] || { echo "::error::$f missing from AnyKernel3"; exit 1; }
+            [[ -x "$STAGE/$f" ]] || { echo "::error::$f is not executable in the checkout"; exit 1; }
+          done
+          IMG="$KERNEL_ABS/arch/arm64/boot/Image"
           [[ -s "$IMG" ]] || { echo "::error::$IMG missing"; exit 1; }
-          cp "$IMG" "$STAGE/Image.gz"
+          cp "$IMG" "$STAGE/Image"
           {
             echo "ANYKERNEL_COMMIT=$REF"
             echo "AK3_STAGE=$STAGE"
-            echo "DTB_NOTE=stock DTB kept (no dtb file shipped)"
+            echo "DTB_NOTE=raw Image swap; installed DTBH, ramdisk, header and SEANDROIDENFORCE kept (split_boot + flash_boot); no dtb shipped"
           } >> "$GITHUB_ENV"
-
-      - name: Phase 14b - write the installer (kernel swap only)
+      - name: Phase 14b - write the installer (raw Image swap, fail closed)
         run: |
           set -Eeuo pipefail
+          shopt -u patsub_replacement 2>/dev/null || true
           AK="$AK3_STAGE/anykernel.sh"
           case "$DEVICE" in
-            star2lte) MODEL_LABEL="Galaxy S9+"; MODELS="star2lte star2ltexx SM-G965F SM-G965F/DS SM-G965N" ;;
-            starlte)  MODEL_LABEL="Galaxy S9";  MODELS="starlte starltexx SM-G960F SM-G960F/DS SM-G960N" ;;
-            crownlte) MODEL_LABEL="Galaxy Note9"; MODELS="crownlte crownltexx SM-N960F SM-N960F/DS SM-N960N" ;;
+            star2lte) MODEL_LABEL="Galaxy S9+" ;;
+            starlte)  MODEL_LABEL="Galaxy S9" ;;
+            crownlte) MODEL_LABEL="Galaxy Note9" ;;
             *) echo "::error::no model map for device '$DEVICE'"; exit 1 ;;
           esac
-          set -- $MODELS
-          NAME1="${1:-}"; NAME2="${2:-}"; NAME3="${3:-}"; NAME4="${4:-}"; NAME5="${5:-}"
-          [[ -n "$NAME1" ]] || { echo "::error::empty device.name1"; exit 1; }
-          cat > "$AK" <<AK3SH
-          ### AnyKernel3 script - Exynos 9810 xxksu+SUSFS (${DEVICE})
+          IFS= read -r -d '' TEMPLATE <<'AK3SH' || true
+          ### AnyKernel3 script - Exynos 9810 xxKSU+SUSFS (@@DEVICE@@) - kernel swap only
           properties() { '
-          kernel.string=Exynos9810 xxksu+SUSFS ${KERNEL_RELEASE:-${KERNEL_VERSION}} for ${DEVICE} (${MODEL_LABEL}) [${TOOLCHAIN_LABEL}]
+          kernel.string=@@KERNEL_STRING@@
           do.devicecheck=1
           do.modules=0
-          do.systemless=1
+          do.systemless=0
           do.cleanup=1
           do.cleanuponabort=0
-          device.name1=${NAME1}
-          device.name2=${NAME2}
-          device.name3=${NAME3}
-          device.name4=${NAME4}
-          device.name5=${NAME5}
+          device.name1=@@DEVICE@@
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
           supported.versions=
           supported.patchlevels=
           supported.vendorpatchlevels=
           '; } # end properties
           ### AnyKernel install
+          # AnyKernel3 resolves BLOCK=boot against /dev/block/by-name, bootdevice/by-name and
+          # platform/*/by-name, trying boot and BOOT (plistboot in tools/ak3-core.sh setup_ak).
           BLOCK=boot;
           IS_SLOT_DEVICE=0;
           RAMDISK_COMPRESSION=auto;
           PATCH_VBMETA_FLAG=auto;
+          # Never let AnyKernel3 treat a Magisk-patched ramdisk as a reason to hexpatch this kernel.
+          NO_MAGISK_CHECK=1;
           # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
           . tools/ak3-core.sh;
-          # boot install: kernel swap only, ramdisk and DTB are repacked untouched
-          dump_boot;
-          write_boot;
+          # ---- 1. dump the installed boot partition and split it with magiskboot.
+          # split_boot only: the ramdisk is neither unpacked nor rebuilt, the DTBH blob stays
+          # exactly as the installed image carries it.
+          split_boot;
+          # ---- 2. fail-closed structure checks on the INSTALLED image and on the new kernel
+          INFO=$SPLITIMG/infotmp;
+          need_info() {
+            grep -Eq "$1" $INFO || abort "Unexpected boot image layout ($2). Nothing was flashed.";
+          }
+          need_info '^HEADER_VER +\[0\]' "header version is not 0";
+          need_info '^SAMSUNG_SEANDROID' "no SEANDROIDENFORCE trailer";
+          need_info '^KERNEL_FMT +\[raw\]' "installed kernel is not a raw ARM64 Image";
+          need_info '^EXTRA_SZ +\[[1-9][0-9]*\]' "no DTBH blob in the dt_size field";
+          [ -s $SPLITIMG/kernel ] || abort "Split produced no kernel. Nothing was flashed.";
+          [ -s $SPLITIMG/extra ] || abort "Split produced no DTBH blob. Nothing was flashed.";
+          [ -s $SPLITIMG/ramdisk.cpio ] || abort "Split produced no ramdisk. Nothing was flashed.";
+          [ "$(dd if=$SPLITIMG/extra bs=1 count=4 2>/dev/null)" = "DTBH" ] || abort "dt_size blob is not Samsung DTBH. Nothing was flashed.";
+          [ -s $AKHOME/Image ] || abort "ZIP has no raw Image. Nothing was flashed.";
+          [ "$(dd if=$AKHOME/Image bs=1 skip=56 count=4 2>/dev/null)" = "ARMd" ] || abort "Image is not a raw ARM64 Image (no ARM\\x64 magic at offset 56). Nothing was flashed.";
+          for f in Image.gz Image.gz-dtb Image-dtb zImage zImage-dtb Image.lz4 Image.lzma Image.bz2 Image.lzo Image.xz Image.fit dtb dt dt.img recovery_dtbo; do
+            [ -e $AKHOME/$f ] && abort "Stray $f in the ZIP would replace stock data. Nothing was flashed.";
+          done;
+          # ---- 3. keep the installed image: always in tmp, best effort on /sdcard
+          cp -f $BOOTIMG $AKHOME/boot-stock-copy.img || abort "Cannot keep a copy of the installed boot image. Nothing was flashed.";
+          if [ -d /data/media/0 ]; then
+            BKNAME=Chimera-stock-boot-$(date +%Y%m%d-%H%M%S).img;
+            if cp -f $BOOTIMG /data/media/0/$BKNAME 2>/dev/null; then
+              ui_print "Installed boot image saved to /sdcard/$BKNAME";
+            else
+              ui_print "Warning: could not save a boot backup to /sdcard";
+            fi;
+          else
+            ui_print "Warning: /data/media/0 not available, no boot backup on /sdcard";
+          fi;
+          # ---- 4. build and write: kernel replaced, everything else as installed
+          flash_boot;
+          # ---- 5. read the partition back and prove what was written
+          cd $AKHOME;
+          dd if=$BLOCK of=$AKHOME/boot-readback.img bs=1048576 2>/dev/null;
+          mkdir -p $AKHOME/readback;
+          cd $AKHOME/readback;
+          magiskboot unpack -h $AKHOME/boot-readback.img > info 2>&1;
+          RB=1;
+          cmp -s kernel $AKHOME/Image || RB=0;
+          cmp -s extra $SPLITIMG/extra || RB=0;
+          for k in HEADER_VER PAGESIZE NAME CMDLINE OS_VERSION OS_PATCH_LEVEL EXTRA_SZ SAMSUNG_SEANDROID; do
+            [ "$(grep "^$k" $INFO)" = "$(grep "^$k" info)" ] || RB=0;
+          done;
+          cd $AKHOME;
+          if [ "$RB" != 1 ]; then
+            ui_print "Read-back verification FAILED, restoring the installed boot image...";
+            dd if=$AKHOME/boot-stock-copy.img of=$BLOCK bs=1048576;
+            abort "Boot image restored. Nothing was changed.";
+          fi;
+          ui_print "Read-back OK: kernel and DTBH match, header fields unchanged.";
+          ## end boot install
           AK3SH
+          KSTR="Exynos9810 xxKSU+SUSFS ${KERNEL_RELEASE:-${KERNEL_VERSION}} for ${DEVICE} (${MODEL_LABEL}) [${TOOLCHAIN_LABEL}]"
+          OUT="${TEMPLATE//@@DEVICE@@/$DEVICE}"
+          OUT="${OUT//@@KERNEL_STRING@@/$KSTR}"
+          printf '%s' "$OUT" > "$AK"
+          chmod 755 "$AK"
           sh -n "$AK" || { echo "::error::generated anykernel.sh has a syntax error"; exit 1; }
-          grep -qx "device.name1=${NAME1}" "$AK" || { echo "::error::device.name1 not set"; exit 1; }
+          bash -n "$AK" || { echo "::error::generated anykernel.sh fails bash -n"; exit 1; }
+          if grep -q '@@' "$AK"; then echo "::error::unreplaced placeholder in anykernel.sh"; exit 1; fi
+          grep -qx "device.name1=${DEVICE}" "$AK" || { echo "::error::device.name1 not set"; exit 1; }
+          for n in 2 3 4 5; do
+            grep -qx "device.name${n}=" "$AK" || { echo "::error::device.name${n} must be empty"; exit 1; }
+          done
           grep -qx 'BLOCK=boot;' "$AK" || { echo "::error::BLOCK not set"; exit 1; }
           grep -qx 'IS_SLOT_DEVICE=0;' "$AK" || { echo "::error::IS_SLOT_DEVICE not set"; exit 1; }
-          grep -q 'dump_boot;' "$AK" && grep -q 'write_boot;' "$AK" || { echo "::error::dump/write_boot missing"; exit 1; }
-          if grep -qiE 'tuna|append_file|\$PATCH' "$AK"; then echo "::error::installer contains example patch operations"; exit 1; fi
-          if [[ -e "$AK3_STAGE/dtb" ]]; then echo "::error::a dtb file is staged; a standalone dtb replaces the stock one and can bootloop"; exit 1; fi
-          echo "::warning::BLOCK=boot is resolved by AnyKernel3 on-device; verify in recovery"
+          grep -qx 'NO_MAGISK_CHECK=1;' "$AK" || { echo "::error::NO_MAGISK_CHECK not set"; exit 1; }
+          grep -qx 'split_boot;' "$AK" || { echo "::error::split_boot missing"; exit 1; }
+          grep -qx 'flash_boot;' "$AK" || { echo "::error::flash_boot missing"; exit 1; }
+          if grep -qE '^(dump_boot|write_boot);' "$AK"; then echo "::error::dump_boot/write_boot would unpack and rebuild the ramdisk"; exit 1; fi
+          if grep -qiE 'tuna|append_file|replace_string|patch_fstab' "$AK"; then echo "::error::installer contains example patch operations"; exit 1; fi
+          for f in dtb dt dt.img Image.gz Image.gz-dtb recovery_dtbo; do
+            if [[ -e "$AK3_STAGE/$f" ]]; then echo "::error::$f is staged; it would replace stock data"; exit 1; fi
+          done
           cp "$AK" "$LOG_DIR/anykernel.sh"
           cat "$AK"
-
+          
       # -- PHASE 15 - package ------------------------------------------------
       - name: Phase 15a - build and verify the flashable ZIP
         run: |
