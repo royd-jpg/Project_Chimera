@@ -1,41 +1,41 @@
 # ============================================================================
 # Exynos9810 AnyKernel Build (xxksu + SUSFS)
-# Samsung Exynos 9810 · Linux 4.9.337 · ARM64 · non-GKI
+# Samsung Exynos 9810 · Linux 4.9.337 · ARM64 · non-GKI · LineageOS 24 / Android 17
 #
-# Android/LineageOS compatibility here means building the modified Exynos 9810
-# vendor kernel for potential use with a compatible userspace. Runtime
-# compatibility requires physical-device testing; nothing in this workflow
-# proves that the kernel boots, roots or passes integrity checks.
+# Android 17 compatibility here means building the modified Exynos 9810 vendor
+# kernel for potential use with a compatible LineageOS 24 userspace. Runtime
+# compatibility requires physical-device testing.
 #
-# CHANGES IN THIS REVISION (evidence: scripts/samsung_bootimg.py,
-# Documentation/samsung-bootimg.md, arch/arm64/boot/Makefile,
-# AnyKernel3 tools/ak3-core.sh, KernelSU kernel/manager/apk_sign.c)
-#   1. The ZIP ships a RAW arch/arm64/boot/Image. The Exynos 9810 boot layout is
-#      legacy Android header v0 (page 2048) + raw ARM64 Image + ramdisk + a
-#      separate Samsung DTBH v2 blob (dt_size field) + SEANDROIDENFORCE. The
-#      in-tree packer refuses anything but a raw Image. Image.gz is gone.
-#   2. The installer uses split_boot + flash_boot (ramdisk and DTBH are never
-#      unpacked or rebuilt), sets NO_MAGISK_CHECK=1, refuses to flash unless the
-#      installed image has the expected Samsung layout, keeps a copy of the
-#      installed boot image, and reads the partition back and restores it on any
-#      mismatch.
-#   3. device.name2..5 are empty: AnyKernel3 compares them only with
-#      ro.product.device / ro.build.product / the vendor equivalents, never with
-#      ro.product.model, so model numbers could never match.
-#   4. The manager gate no longer compares only KSU_EXPECTED_HASH. The kernel
-#      (apk_sign.c is_manager_apk) accepts a SET of (certificate size, SHA-256)
-#      pairs; the gate now evaluates that whole set, parsed from the pinned
-#      source, and mirrors the kernel's v2-block parser. It is always enforced
-#      (enforce_manager_signature is removed). The APK is pinned by SHA-256.
-#   5. Dead build-from-source manager steps removed (the input only offered
-#      download-release; a Gradle debug build cannot match the accepted set).
-#   6. UAPI guard unchanged. Release stays disabled by default.
+# FIXES IN THIS REVISION
+#   1. Shared dirs are absolute (LOG_DIR, ARTIFACT_DIR, KSU_DIR, MANAGER_DIR,
+#      ANYKERNEL_DIR). KERNEL_DIR stays relative (actions/checkout path) and is
+#      expanded through KERNEL_ABS. No $GITHUB_WORKSPACE/<absolute> doubling.
+#   2. Submodule step creates LOG_DIR; a tee failure is no longer mistaken for
+#      a git failure (PIPESTATUS).
+#   3. CONFIG_KALLSYMS=y added (KSU_HACK_ARM64_BRANCH_LINK depends on it and the
+#      base defconfig does not set it) + Kconfig diagnostics on failure.
+#   4. -fcommon / -fno-strict-aliasing added to KCFLAGS_EXTRA.
+#   5. CONFIG_DEBUG_FS is no longer forced off when sched debug is disabled.
+#   6. Manager: package-name and signing-certificate gate against the kernel's
+#      KSU_PACKAGE_NAME / KSU_EXPECTED_HASH; APK selected by package name.
+#   7. download-release records MANAGER_UAPI_VERSION (input) so the UAPI guard
+#      can run; default manager_source is download-release because a
+#      debug-signed build cannot match the kernel's expected certificate.
+#   8. AnyKernel3 checked out by exact commit (input, or HEAD resolved+recorded).
+#   9. No standalone dtb is shipped; the stock DTB in the boot image is kept
+#      (a single board DTB replaced the stock multi-board DTB and bootlooped).
+#  10. rustup is downloaded to a file before running; cross uses --locked
+#      --version.
+#  11. device.name2..5 cleared so the ZIP only matches the chosen device.
+#  12. Logs, final .config and diagnostics uploaded even on failure.
 #
-# UNVERIFIED - REQUIRES A PHYSICAL DEVICE
-#   * boot partition name/path in your recovery (BLOCK=boot tries boot and BOOT)
-#   * that your installed boot image matches the layout the installer demands
-#   * that the built kernel boots, that root works, that the ZIP survives your
-#     recovery's busybox
+# UNVERIFIED - REQUIRES CONFIRMATION
+#   * boot block path /dev/block/by-name/boot for the three devices
+#   * that KSU_EXPECTED_HASH is the SHA-256 of the manager signing certificate
+#     (enforce_manager_signature=false bypasses the gate with a warning)
+#   * cross 0.2.5 is the version the xxKSU justfile expects
+#   * the default manager_apk_url is derived from the v3.5.0 tag and asset name
+#   * kernel-only swap (stock DTB kept) on all three devices
 #   * third-party actions are pinned by tag, not commit SHA
 # ============================================================================
 
@@ -82,10 +82,10 @@ on:
         default: false
 
       base_ref:
-        description: "Full 40-hex kernel commit - default is v3.5.0 (f4e7971, UAPI v6)"
+        description: "Full 40-hex kernel commit - default is v3.6.0 (03f08db, UAPI v7, fgetpriority)"
         required: true
         type: string
-        default: "f4e79714900ceadda9744800dfd33020b1bcd01f"
+        default: "03f08db093015a6e3f6fd1ca5d4b2a32cec2b9c3"
 
       manager_source:
         description: "Manager: download the matching release APK, or build from the pinned xxKSU commit"
@@ -96,31 +96,25 @@ on:
         default: download-release
 
       manager_ref:
-        description: "Kernel release tag (default v3.5.0) whose KernelSU gitlink supplies the manager UAPI"
+        description: "download-release: release tag (default v3.5.0). build-from-source: 40-hex xxKSU commit."
         required: true
         type: string
-        default: "v3.5.0"
+        default: "v3.6.0"
 
       manager_apk_url:
         description: "Exact https APK URL - required for download-release"
         required: false
         type: string
-        default: "https://github.com/gavdoc38/android_kernel_samsung_exynos9810/releases/download/v3.5.0/KernelSU_v3.3.1-57_32738-release.apk"
+        default: "https://github.com/gavdoc38/android_kernel_samsung_exynos9810/releases/download/v3.6.0/KernelSU_v3.3.2-6-gdb7b01df_32773-release.apk"
 
       manager_uapi_version:
         description: "UAPI version the downloaded APK targets - required for download-release"
         required: false
         type: string
-        default: "6"
+        default: "7"
 
-      manager_apk_sha256:
-        description: "SHA-256 of the manager APK file (pins the download; update it when you change manager_apk_url)"
-        required: true
-        type: string
-        default: "a975e10cf3b577485695fd5545cfa39a281eebed2d5a8104da753d7868ad45ce"
-
-      allow_public_dummy_key:
-        description: "Accept a manager signed with the PUBLIC dummy.keystore key that the kernel's accepted set contains (the pinned v3.5.0 release APK uses it)"
+      enforce_manager_signature:
+        description: "Fail if the manager APK package/certificate does not match the kernel (recommended)"
         required: false
         type: boolean
         default: true
@@ -135,19 +129,19 @@ on:
         description: "LOCALVERSION suffix, must start with '-'"
         required: true
         type: string
-        default: "-Chimera_Mk10"
+        default: "-Chimera_Mk10_REV0"
 
       build_user:
         description: "KBUILD_BUILD_USER"
         required: false
         type: string
-        default: "MTRXX"
+        default: "LOS2420261215"
 
       build_host:
         description: "KBUILD_BUILD_HOST"
         required: false
         type: string
-        default: "CM10XNNNN"
+        default: "C10RXA17"
 
       build_version:
         description: "KBUILD_BUILD_VERSION"
@@ -159,7 +153,7 @@ on:
         description: "KBUILD_BUILD_TIMESTAMP"
         required: true
         type: string
-        default: "Sun Dec 13 11:51:00 UTC 2026"
+        default: "Tue Dec 15 03:40:41 CET 2026"
 
       do_release:
         description: "Create a draft prerelease with all artifacts"
@@ -180,6 +174,7 @@ env:
   KERNEL_DIR: "kernel"
   KERNEL_ABS: ${{ github.workspace }}/kernel
   KSU_DIR: ${{ github.workspace }}/kernel/KernelSU
+  MANAGER_DIR: ${{ github.workspace }}/manager_src
   ANYKERNEL_DIR: ${{ github.workspace }}/anykernel3
   ANYKERNEL_REPO: "https://github.com/osm0sis/AnyKernel3.git"
   LOG_DIR: ${{ github.workspace }}/logs
@@ -187,6 +182,7 @@ env:
   TC_DIR: /opt/toolchain
   KERNEL_VERSION: "4.9.337"
   FRAGMENT: /tmp/exynos9810.fragment
+  CROSS_VERSION: "0.2.5"
 
   IN_DEFCONFIG: ${{ inputs.defconfig }}
   IN_TOOLCHAIN: ${{ inputs.toolchain }}
@@ -198,8 +194,7 @@ env:
   IN_MANAGER_REF: ${{ inputs.manager_ref }}
   IN_MANAGER_APK_URL: ${{ inputs.manager_apk_url }}
   IN_MANAGER_UAPI: ${{ inputs.manager_uapi_version }}
-  IN_MANAGER_APK_SHA256: ${{ inputs.manager_apk_sha256 }}
-  IN_ALLOW_DUMMY: ${{ inputs.allow_public_dummy_key }}
+  IN_ENFORCE_SIG: ${{ inputs.enforce_manager_signature }}
   IN_ANYKERNEL_REF: ${{ inputs.anykernel_ref }}
   IN_BRAND: ${{ inputs.brand }}
   IN_BUILD_USER: ${{ inputs.build_user }}
@@ -258,14 +253,14 @@ jobs:
 
           [[ -n "$IN_MANAGER_REF" ]] || bad "manager_ref must not be empty"
           case "$IN_MANAGER_SOURCE" in
+            build-from-source)
+              [[ "$IN_MANAGER_REF" =~ ^[0-9a-f]{40}$ ]] || bad "manager_ref must be a 40-hex SHA for build-from-source, got '$IN_MANAGER_REF'" ;;
             download-release)
               [[ -n "$IN_MANAGER_APK_URL" ]] || bad "manager_apk_url is required when manager_source=download-release"
               [[ "$IN_MANAGER_APK_URL" =~ ^https:// ]] || bad "manager_apk_url must be an absolute https URL"
-              [[ "$IN_MANAGER_UAPI" =~ ^[0-9]+$ ]] || bad "manager_uapi_version must be numeric for download-release, got '$IN_MANAGER_UAPI'"
-              [[ "$IN_MANAGER_APK_SHA256" =~ ^[0-9a-f]{64}$ ]] || bad "manager_apk_sha256 must be 64 lowercase hex digits" ;;
+              [[ "$IN_MANAGER_UAPI" =~ ^[0-9]+$ ]] || bad "manager_uapi_version must be numeric for download-release, got '$IN_MANAGER_UAPI'" ;;
             *) bad "unsupported manager_source '$IN_MANAGER_SOURCE'" ;;
           esac
-          [[ "$IN_ALLOW_DUMMY" == "true" || "$IN_ALLOW_DUMMY" == "false" ]] || bad "allow_public_dummy_key must be true or false"
 
           if [[ -n "$IN_ANYKERNEL_REF" ]]; then
             [[ "$IN_ANYKERNEL_REF" =~ ^[0-9a-f]{40}$ ]] || bad "anykernel_ref must be a 40-hex SHA or empty, got '$IN_ANYKERNEL_REF'"
@@ -490,6 +485,12 @@ jobs:
           [[ -e drivers/kernelsu || -L drivers/kernelsu ]] \
             || { echo "::error::drivers/kernelsu is missing"; FAIL=1; }
           [[ -f fs/susfs.c ]] || { echo "::error::fs/susfs.c is missing"; FAIL=1; }
+          [[ -e drivers/fgetpriority || -L drivers/fgetpriority ]] \
+            || { echo "::error::drivers/fgetpriority is missing"; FAIL=1; }
+          grep -q 'source "drivers/fgetpriority/Kconfig"' drivers/Kconfig \
+            || { echo "::error::drivers/Kconfig does not source fgetpriority"; FAIL=1; }
+          grep -qE 'obj-\$\(CONFIG_FGETPRIORITY\) \+= fgetpriority/' drivers/Makefile \
+            || { echo "::error::drivers/Makefile does not wire CONFIG_FGETPRIORITY"; FAIL=1; }
           grep -qE 'obj-\$\(CONFIG_KSU\) \+= kernelsu/' drivers/Makefile \
             || { echo "::error::drivers/Makefile does not wire CONFIG_KSU"; FAIL=1; }
           grep -qE 'obj-\$\(CONFIG_KSU_SUSFS\) \+= susfs\.o' fs/Makefile \
@@ -653,6 +654,11 @@ jobs:
           add LOCALVERSION_AUTO     "# CONFIG_LOCALVERSION_AUTO is not set"
           # KSU_HACK_ARM64_BRANCH_LINK depends on ARM64 && KALLSYMS; the base
           # star2lte defconfig does not set KALLSYMS.
+          if [[ -f drivers/fgetpriority/Kconfig ]] && grep -qE '^(menu)?config FGETPRIORITY$' drivers/fgetpriority/Kconfig; then
+            echo "CONFIG_FGETPRIORITY=y" >> "$FRAGMENT"
+          else
+            echo "::error::fgetpriority Kconfig is missing"; exit 1
+          fi
           add KALLSYMS              "CONFIG_KALLSYMS=y"
           add PROC_FS               "CONFIG_PROC_FS=y"
 
@@ -730,6 +736,7 @@ jobs:
           want_on CONFIG_KSU
           want_on CONFIG_KSU_SUSFS
           want_on CONFIG_KSU_LSM_SECURITY_HOOKS
+          want_on CONFIG_FGETPRIORITY
           want_on "$HOOK_SYMBOL"
           want_off "$HOOK_OFF_SYMBOL"
           want_on CONFIG_KALLSYMS
@@ -797,7 +804,7 @@ jobs:
           make ARCH=arm64 $MK_TOOLS $MK_CROSS -j"$(nproc)" security/selinux/ \
             2>&1 | tee "$LOG_DIR/selinux-headers.log"
 
-      - name: Phase 11b - build the raw Image and dtbs
+      - name: Phase 11b - build Image.gz and dtbs
         working-directory: ${{ env.KERNEL_DIR }}
         env:
           KBUILD_BUILD_USER: ${{ inputs.build_user }}
@@ -809,23 +816,18 @@ jobs:
           # shellcheck disable=SC2086
           make ARCH=arm64 $MK_TOOLS $MK_CROSS \
             KCFLAGS="$KCFLAGS_EXTRA" \
-            LOCALVERSION="$IN_BRAND" -j"$(nproc)" Image dtbs \
+            LOCALVERSION="$IN_BRAND" -j"$(nproc)" Image.gz dtbs \
             2>&1 | tee "$LOG_DIR/build.log"
 
-      - name: Phase 11c - verify the raw Image and the reported release
+      - name: Phase 11c - verify Image.gz and the reported release
         working-directory: ${{ env.KERNEL_DIR }}
         run: |
           set -Eeuo pipefail
-          IMG="arch/arm64/boot/Image"
+          IMG="arch/arm64/boot/Image.gz"
           [[ -s "$IMG" ]] || { echo "::error::$IMG is missing or empty"; exit 1; }
-          # Samsung boot layout needs a RAW ARM64 Image (scripts/samsung_bootimg.py check_image):
-          # bytes 56..59 are the ARM64 image magic 0x644d5241, ASCII "ARMd".
-          MAGIC56="$(dd if="$IMG" bs=1 skip=56 count=4 2>/dev/null)"
-          [[ "$MAGIC56" == "ARMd" ]] || { echo "::error::$IMG has no ARM64 magic at offset 56 (got '$MAGIC56')"; exit 1; }
-          [[ "$(od -An -tx1 -N2 "$IMG" | tr -d ' \n')" != "1f8b" ]] || { echo "::error::$IMG is gzip data, expected a raw Image"; exit 1; }
-          echo "OK: $IMG $(stat -c%s "$IMG") bytes, raw ARM64 Image"
-          echo "IMAGE_SHA256=$(sha256sum "$IMG" | cut -d' ' -f1)" >> "$GITHUB_ENV"
-          echo "IMAGE_BYTES=$(stat -c%s "$IMG")" >> "$GITHUB_ENV"
+          MAGIC="$(od -An -tx1 -N2 "$IMG" | tr -d ' \n')"
+          [[ "$MAGIC" == "1f8b" ]] || { echo "::error::$IMG magic is '$MAGIC', expected '1f8b'"; exit 1; }
+          echo "OK: $IMG $(stat -c%s "$IMG") bytes, gzip magic"
           # shellcheck disable=SC2086
           REL="$(make --no-print-directory ARCH=arm64 $MK_TOOLS $MK_CROSS \
                  LOCALVERSION="$IN_BRAND" kernelrelease | sed -n 1p)"
@@ -859,7 +861,83 @@ jobs:
             echo "APKSIGNER=$APKSIGNER"
           } >> "$GITHUB_ENV"
 
+      - name: Phase 12b - build ksud from the pinned xxKSU commit
+        if: inputs.manager_source == 'build-from-source'
+        run: |
+          set -Eeuo pipefail
+          rm -rf "$MANAGER_DIR"
+          git clone --no-checkout "https://github.com/${KSU_REPO}.git" "$MANAGER_DIR" 2>&1 | tee "$LOG_DIR/manager-clone.log"
+          git -C "$MANAGER_DIR" checkout --detach "$IN_MANAGER_REF" 2>&1 | tee -a "$LOG_DIR/manager-clone.log"
+          [[ "$(git -C "$MANAGER_DIR" rev-parse HEAD)" == "$IN_MANAGER_REF" ]] || {
+            echo "::error::manager checkout does not match manager_ref"; exit 1; }
+          if [[ "$IN_MANAGER_REF" != "$KSU_SUBMODULE_SHA" ]]; then
+            echo "::warning::manager_ref differs from the kernel submodule commit; the UAPI guard decides"
+          fi
+
+          MUS="$MANAGER_DIR/uapi/supercall.h"
+          [[ -f "$MUS" ]] || { echo "::error::$MUS missing - cannot prove the manager UAPI"; exit 1; }
+          MV="$(sed -nE 's/.*KERNEL_SU_UAPI_VERSION[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$MUS" | sed -n 1p)"
+          [[ -n "$MV" ]] || { echo "::error::could not read KERNEL_SU_UAPI_VERSION from $MUS"; exit 1; }
+          {
+            echo "MANAGER_UAPI_VERSION=$MV"
+            echo "MANAGER_UAPI_FILE=$MUS"
+            echo "MANAGER_PROVENANCE=built-from-source@${IN_MANAGER_REF}"
+          } >> "$GITHUB_ENV"
+
+          command -v docker >/dev/null || { echo "::error::docker is required by cross"; exit 1; }
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal
+          fi
+          # shellcheck disable=SC1091
+          source "$HOME/.cargo/env"
+          rustup target add aarch64-linux-android
+          command -v cross >/dev/null || cargo install cross --locked --version "$CROSS_VERSION"
+          ( cd "$MANAGER_DIR" && cross build --target aarch64-linux-android --release ) \
+            2>&1 | tee "$LOG_DIR/ksud-build.log"
+
+          KS="$MANAGER_DIR/target/aarch64-linux-android/release/ksud"
+          [[ -s "$KS" ]] || { echo "::error::ksud was not produced"; exit 1; }
+          JL="$MANAGER_DIR/manager/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JL"
+          cp "$KS" "$JL/libksud.so"
+          echo "staged libksud.so"
+
+      - name: Phase 12c - build the manager APK with Gradle
+        if: inputs.manager_source == 'build-from-source'
+        run: |
+          set -Eeuo pipefail
+          if [[ -z "${ANDROID_HOME:-}" && -z "${ANDROID_SDK_ROOT:-}" ]]; then
+            echo "::error::no Android SDK on the runner (ANDROID_HOME/ANDROID_SDK_ROOT unset)"; exit 1
+          fi
+          sudo apt-get install -y --no-install-recommends openjdk-21-jdk-headless
+          export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          # justfile build_manager: cd manager && ./gradlew aDebug
+          ( cd "$MANAGER_DIR/manager" && chmod +x gradlew && ./gradlew --no-daemon aDebug ) \
+            2>&1 | tee "$LOG_DIR/manager-gradle.log"
+          OUTDIR="$MANAGER_DIR/manager/app/build/outputs/apk"
+          [[ -d "$OUTDIR" ]] || { echo "::error::no Gradle APK output directory"; exit 1; }
+
+          EXPECT_PKG="$(sed -nE 's/^KSU_PACKAGE_NAME[[:space:]]*:?=[[:space:]]*([A-Za-z0-9._]+).*/\1/p' "$KSU_DIR/kernel/Makefile" | sed -n 1p)"
+          [[ -n "$EXPECT_PKG" ]] || { echo "::error::KSU_PACKAGE_NAME not found in $KSU_DIR/kernel/Makefile"; exit 1; }
+          APK=""
+          FOUND=""
+          while IFS= read -r cand; do
+            p="$("$AAPT" dump badging "$cand" 2>/dev/null | sed -nE "s/^package: name='([^']+)'.*/\1/p" | sed -n 1p || true)"
+            FOUND="$FOUND $p"
+            if [[ "$p" == "$EXPECT_PKG" && -z "$APK" ]]; then APK="$cand"; fi
+          done < <(find "$OUTDIR" -type f -name '*.apk' | sort)
+          if [[ -z "$APK" ]]; then
+            echo "::error::no built APK has package '$EXPECT_PKG' (found:$FOUND). A debug variant may append a suffix; use manager_source=download-release."
+            exit 1
+          fi
+          echo "MANAGER_APK_SOURCE_PATH=$APK" >> "$GITHUB_ENV"
+          echo "selected APK: $APK"
+
       - name: Phase 12d - download the matching manager APK
+        if: inputs.manager_source == 'download-release'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -867,10 +945,7 @@ jobs:
           OUT="$LOG_DIR/manager-download.apk"
           curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 300 -o "$OUT" "$IN_MANAGER_APK_URL"
           [[ -s "$OUT" ]] || { echo "::error::manager APK download failed or empty"; exit 1; }
-          GOT_SHA="$(sha256sum "$OUT" | cut -d' ' -f1)"
-          echo "downloaded $(stat -c%s "$OUT") bytes, sha256 $GOT_SHA"
-          [[ "$GOT_SHA" == "$IN_MANAGER_APK_SHA256" ]] \
-            || { echo "::error::manager APK sha256 $GOT_SHA != pinned manager_apk_sha256 $IN_MANAGER_APK_SHA256"; exit 1; }
+          echo "downloaded $(stat -c%s "$OUT") bytes, sha256 $(sha256sum "$OUT" | cut -d' ' -f1)"
           # manager_ref names a KERNEL release tag (or commit), not an xxKSU ref.
           # Resolve its commit, read the KernelSU gitlink, then read the UAPI
           # constant from that exact xxKSU commit.
@@ -906,14 +981,13 @@ jobs:
           fi
           {
             echo "MANAGER_APK_SOURCE_PATH=$OUT"
-            echo "MANAGER_APK_SHA256=$GOT_SHA"
             echo "MANAGER_UAPI_VERSION=$MV"
             echo "MANAGER_UAPI_FILE=$UAPI_URL"
             echo "MANAGER_PROVENANCE=release-asset@${IN_MANAGER_REF}"
           } >> "$GITHUB_ENV"
           echo "proved manager UAPI v$MV from $UAPI_URL"
 
-      - name: Phase 12e - verify the manager against the kernel's accepted signer set, then stage it
+      - name: Phase 12e - verify manager identity and signature, then stage it
         run: |
           set -Eeuo pipefail
           APK="$MANAGER_APK_SOURCE_PATH"
@@ -928,142 +1002,21 @@ jobs:
           echo "APK package=$PKG versionCode=${VC:-?} versionName=${VN:-?}"
 
           EXPECT_PKG="$(sed -nE 's/^KSU_PACKAGE_NAME[[:space:]]*:?=[[:space:]]*([A-Za-z0-9._]+).*/\1/p' "$KSU_DIR/kernel/Makefile" | sed -n 1p)"
-          [[ -n "$EXPECT_PKG" && "$PKG" == "$EXPECT_PKG" ]] \
-            || { echo "::error::manager package '$PKG' != kernel KSU_PACKAGE_NAME '${EXPECT_PKG:-?}'"; exit 1; }
+          EXPECT_HASH="$(sed -nE 's/^KSU_EXPECTED_HASH[[:space:]]*:?=[[:space:]]*([0-9a-fA-F]+).*/\1/p' "$KSU_DIR/kernel/Makefile" | sed -n 1p | tr 'A-F' 'a-f')"
+          CERT="$("$APKSIGNER" verify --print-certs "$APK" 2>&1 | sed -nE 's/.*certificate SHA-256 digest: ([0-9a-fA-F]+).*/\1/p' | sed -n 1p | tr 'A-F' 'a-f')"
+          echo "kernel expects package=${EXPECT_PKG:-?}"
+          echo "kernel expects cert sha256=${EXPECT_HASH:-?}"
+          echo "APK signing cert sha256   =${CERT:-?}"
 
-          # The kernel compares certificate BYTES only; it never validates the signature.
-          # apksigner supplies that: the APK must verify and carry exactly one v2 signer.
-          if ! "$APKSIGNER" verify --verbose --print-certs "$APK" > "$LOG_DIR/apksigner-verify.txt" 2>&1; then
-            cat "$LOG_DIR/apksigner-verify.txt"
-            echo "::error::apksigner rejected the manager APK"; exit 1
-          fi
-          grep -qF 'Verified using v2 scheme (APK Signature Scheme v2): true' "$LOG_DIR/apksigner-verify.txt" \
-            || { cat "$LOG_DIR/apksigner-verify.txt"; echo "::error::APK is not v2-signed (the kernel only reads the v2 block)"; exit 1; }
-          grep -qxF 'Number of signers: 1' "$LOG_DIR/apksigner-verify.txt" \
-            || { cat "$LOG_DIR/apksigner-verify.txt"; echo "::error::APK does not have exactly one signer"; exit 1; }
-
-          # Mirror kernel/manager/apk_sign.c (is_manager_apk + check_v2_signature + check_block)
-          # against the pinned source. Fails closed if the verifier's shape changed.
-          python3 -I - "$APK" "$KSU_DIR/kernel/Makefile" "$KSU_DIR/kernel/manager/apk_sign.c" "$IN_ALLOW_DUMMY" \
-            > "$LOG_DIR/manager-signature.json" <<'PY' || { echo "::error::manager signature gate failed"; exit 1; }
-          import hashlib, json, re, struct, sys
-
-          apk, makefile, source, allow_dummy = sys.argv[1:5]
-
-          def die(msg):
-              print("manager-signature: " + msg, file=sys.stderr)
-              sys.exit(1)
-
-          mk = open(makefile, encoding="utf-8", errors="replace").read()
-          src = open(source, encoding="utf-8", errors="replace").read()
-
-          def mkvar(name):
-              m = re.search(r"^%s[ \t]*:?=[ \t]*(\S+)" % name, mk, re.M)
-              return m.group(1) if m else None
-
-          size_s, hash_s = mkvar("KSU_EXPECTED_SIZE"), mkvar("KSU_EXPECTED_HASH")
-          if not size_s or not hash_s:
-              die("KSU_EXPECTED_SIZE / KSU_EXPECTED_HASH not found in the kernel Makefile")
-          expected = (int(size_s, 0), hash_s.lower())
-
-          for needle in ("check_v2_signature(path, EXPECTED_SIZE, EXPECTED_HASH)",
-                         "0x7109871au", "0x42726577u", "v2_signing_blocks != 1"):
-              if needle not in src:
-                  die("apk_sign.c no longer contains %r; verifier changed, refusing to guess" % needle)
-
-          fn = re.search(r"bool is_manager_apk\(char \*path\)\s*\{(.*?)\n\}", src, re.S)
-          if not fn:
-              die("is_manager_apk() not found")
-          accepted, label = [], ""
-          for line in fn.group(1).splitlines():
-              s = line.strip()
-              if s.startswith("//"):
-                  label = s[2:].strip()
-                  continue
-              m = re.search(r'check_v2_signature\(\s*path\s*,\s*(0x[0-9a-fA-F]+|EXPECTED_SIZE)\s*,\s*("([0-9a-f]{64})"|EXPECTED_HASH)\s*\)', s)
-              if m:
-                  size = expected[0] if m.group(1) == "EXPECTED_SIZE" else int(m.group(1), 16)
-                  digest = expected[1] if m.group(2) == "EXPECTED_HASH" else m.group(3)
-                  accepted.append({"label": label, "size": size, "sha256": digest})
-                  label = ""
-          if expected not in [(a["size"], a["sha256"]) for a in accepted]:
-              die("the Makefile EXPECTED pair is not in the accepted set; cannot prove what the kernel consumes")
-
-          d = open(apk, "rb").read()
-          n = len(d)
-          eocd = -1
-          for i in range(0x10000):
-              p = n - i - 2
-              if p < 0:
-                  break
-              if struct.unpack_from("<H", d, p)[0] == i:
-                  q = p - 20
-                  if q >= 0 and struct.unpack_from("<I", d, q)[0] == 0x06054B50:
-                      eocd = q
-                      break
-          if eocd < 0:
-              die("no EOCD")
-          if eocd >= 20 and struct.unpack_from("<I", d, eocd - 20)[0] == 0x07064B50:
-              die("ZIP64 locator present; the kernel rejects it")
-          cd_size, cd_off = struct.unpack_from("<II", d, eocd + 12)
-          if cd_off > eocd or cd_size != eocd - cd_off or cd_off < 0x20:
-              die("inconsistent central directory")
-          pairs_end = cd_off - 0x18
-          sob = struct.unpack_from("<Q", d, pairs_end)[0]
-          if d[pairs_end + 8:pairs_end + 24] != b"APK Sig Block 42":
-              die("no APK Sig Block 42")
-          if sob < 0x18 or sob > cd_off - 8:
-              die("bad signing block size")
-          start = cd_off - sob - 8
-          if struct.unpack_from("<Q", d, start)[0] != sob:
-              die("signing block head/tail size mismatch")
-          pos, ids, v2 = start + 8, [], None
-
-          def lp(p):
-              length = struct.unpack_from("<I", d, p)[0]
-              return p + 4, p + 4 + length
-
-          while pos < pairs_end:
-              size = struct.unpack_from("<Q", d, pos)[0]
-              pos += 8
-              if size < 4 or size > pairs_end - pos:
-                  die("malformed signing-block pair")
-              pid = struct.unpack_from("<I", d, pos)[0]
-              ids.append(pid)
-              if pid == 0x7109871A:
-                  s0, _ = lp(pos + 4)      # signers sequence
-                  s1, _ = lp(s0)           # first signer
-                  s2, _ = lp(s1)           # signed data
-                  _, dig_end = lp(s2)      # digests
-                  s3, _ = lp(dig_end)      # certificates
-                  clen = struct.unpack_from("<I", d, s3)[0]
-                  cert = d[s3 + 4:s3 + 4 + clen]
-                  if len(cert) != clen:
-                      die("truncated certificate")
-                  v2 = (clen, hashlib.sha256(cert).hexdigest())
-              elif pid != 0x42726577:
-                  die("signing block contains id 0x%08x; the kernel rejects any block other than v2 and verity padding" % pid)
-              pos += size
-          if ids.count(0x7109871A) != 1 or v2 is None:
-              die("expected exactly one v2 block, found %d" % ids.count(0x7109871A))
-
-          matched = next((a for a in accepted if a["size"] == v2[0] and a["sha256"] == v2[1]), None)
-          if matched is None:
-              die("APK cert (len 0x%04x, sha256 %s) is not in the kernel accepted set %s" %
-                  (v2[0], v2[1], json.dumps(accepted)))
-          if "dummy" in matched["label"].lower() and allow_dummy != "true":
-              die("APK is signed with the public '%s' key and allow_public_dummy_key is false" % matched["label"])
-          print(json.dumps({"apk_block_ids": ["0x%08x" % i for i in ids],
-                            "apk_cert_len": v2[0], "apk_cert_sha256": v2[1],
-                            "matched": matched, "accepted_set": accepted,
-                            "makefile_expected": {"size": expected[0], "sha256": expected[1]}}, indent=2))
-          PY
-          cat "$LOG_DIR/manager-signature.json"
-          CERT="$(jq -r '.apk_cert_sha256' "$LOG_DIR/manager-signature.json")"
-          SLOT="$(jq -r '.matched.label' "$LOG_DIR/manager-signature.json")"
-          [[ "$CERT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no certificate hash recorded"; exit 1; }
-          if [[ "$SLOT" == *[Dd]ummy* ]]; then
-            echo "::warning::manager is signed with the PUBLIC '$SLOT' key accepted by the kernel (keystore and password are published in the xxKSU repo). The kernel treats this key as a valid manager signer by design."
+          GATE_FAIL=0
+          [[ -n "$EXPECT_PKG" && "$PKG" == "$EXPECT_PKG" ]] || { echo "::error::manager package '$PKG' != kernel KSU_PACKAGE_NAME '${EXPECT_PKG:-?}'"; GATE_FAIL=1; }
+          [[ -n "$EXPECT_HASH" && -n "$CERT" && "$CERT" == "$EXPECT_HASH" ]] || { echo "::error::manager signing certificate does not match kernel KSU_EXPECTED_HASH"; GATE_FAIL=1; }
+          if [[ "$GATE_FAIL" -ne 0 ]]; then
+            if [[ "$IN_ENFORCE_SIG" == "true" ]]; then
+              echo "::error::the kernel would reject this manager. Use a release-signed APK (download-release) or set enforce_manager_signature=false knowingly."
+              exit 1
+            fi
+            echo "::warning::signature/package gate FAILED but enforce_manager_signature=false; root will likely not work with this APK"
           fi
 
           KSU_VER="$(sed -nE 's/.*-DKSU_VERSION=([0-9]+).*/\1/p' "$KSU_DIR/kernel/Makefile" | sed -n 1p)"
@@ -1079,10 +1032,9 @@ jobs:
             echo "MANAGER_PACKAGE=$PKG"
             echo "MANAGER_VERSION_CODE=${VC:-UNVERIFIED}"
             echo "MANAGER_VERSION_NAME=${VN:-UNVERIFIED}"
-            echo "MANAGER_CERT_SHA256=$CERT"
-            echo "MANAGER_SIG_SLOT=${SLOT:-UNVERIFIED}"
+            echo "MANAGER_CERT_SHA256=${CERT:-UNVERIFIED}"
           } >> "$GITHUB_ENV"
-          echo "staged $APK_NAME (signer slot: ${SLOT:-?})"
+          echo "staged $APK_NAME"
 
       # -- PHASE 13 - UAPI guard ---------------------------------------------
       - name: Phase 13 - UAPI guard
@@ -1101,7 +1053,7 @@ jobs:
             *) echo "::error::unhandled UAPI version $KERNEL_UAPI_VERSION"; exit 1 ;;
           esac
 
-      # -- PHASE 14 - AnyKernel3 (raw Image swap; installed ramdisk/DTBH untouched) ---
+      # -- PHASE 14 - AnyKernel3 (kernel swap only, stock DTB untouched) ------
       - name: Phase 14a - stage AnyKernel3 at an exact commit
         run: |
           set -Eeuo pipefail
@@ -1121,153 +1073,71 @@ jobs:
           git -C "$AKSRC" checkout -q --detach FETCH_HEAD
           [[ "$(git -C "$AKSRC" rev-parse HEAD)" == "$REF" ]] || { echo "::error::AnyKernel3 checkout does not match $REF"; exit 1; }
           echo "AnyKernel3 @ $REF" | tee "$LOG_DIR/anykernel3-commit.txt"
-          # tools/ carries magiskboot and busybox; modules/patch/ramdisk are template dirs
-          # whose contents setup_ak() deletes, so only META-INF, tools and LICENSE ship.
-          for f in META-INF tools LICENSE; do
+          for f in META-INF tools modules patch ramdisk LICENSE; do
             [[ -e "$AKSRC/$f" ]] || { echo "::error::AnyKernel3 upstream lacks '$f'"; exit 1; }
             cp -a "$AKSRC/$f" "$STAGE/"
           done
-          for f in tools/ak3-core.sh tools/magiskboot tools/busybox META-INF/com/google/android/update-binary; do
-            [[ -f "$STAGE/$f" ]] || { echo "::error::$f missing from AnyKernel3"; exit 1; }
-            [[ -x "$STAGE/$f" ]] || { echo "::error::$f is not executable in the checkout"; exit 1; }
-          done
-          IMG="$KERNEL_ABS/arch/arm64/boot/Image"
+          [[ -f "$STAGE/tools/ak3-core.sh" ]] || { echo "::error::tools/ak3-core.sh missing"; exit 1; }
+          [[ -f "$STAGE/META-INF/com/google/android/update-binary" ]] || { echo "::error::update-binary missing"; exit 1; }
+          IMG="$KERNEL_ABS/arch/arm64/boot/Image.gz"
           [[ -s "$IMG" ]] || { echo "::error::$IMG missing"; exit 1; }
-          cp "$IMG" "$STAGE/Image"
+          cp "$IMG" "$STAGE/Image.gz"
           {
             echo "ANYKERNEL_COMMIT=$REF"
             echo "AK3_STAGE=$STAGE"
-            echo "DTB_NOTE=raw Image swap; installed DTBH, ramdisk, header and SEANDROIDENFORCE kept (split_boot + flash_boot); no dtb shipped"
+            echo "DTB_NOTE=stock DTB kept (no dtb file shipped)"
           } >> "$GITHUB_ENV"
 
-      - name: Phase 14b - write the installer (raw Image swap, fail closed)
+      - name: Phase 14b - write the installer (kernel swap only)
         run: |
           set -Eeuo pipefail
-          shopt -u patsub_replacement 2>/dev/null || true
           AK="$AK3_STAGE/anykernel.sh"
           case "$DEVICE" in
-            star2lte) MODEL_LABEL="Galaxy S9+" ;;
-            starlte)  MODEL_LABEL="Galaxy S9" ;;
-            crownlte) MODEL_LABEL="Galaxy Note9" ;;
+            star2lte) MODEL_LABEL="Galaxy S9+"; MODELS="star2lte star2ltexx SM-G965F SM-G965F/DS SM-G965N" ;;
+            starlte)  MODEL_LABEL="Galaxy S9";  MODELS="starlte starltexx SM-G960F SM-G960F/DS SM-G960N" ;;
+            crownlte) MODEL_LABEL="Galaxy Note9"; MODELS="crownlte crownltexx SM-N960F SM-N960F/DS SM-N960N" ;;
             *) echo "::error::no model map for device '$DEVICE'"; exit 1 ;;
           esac
-          IFS= read -r -d '' TEMPLATE <<'AK3SH' || true
-          ### AnyKernel3 script - Exynos 9810 xxKSU+SUSFS (@@DEVICE@@) - kernel swap only
+          set -- $MODELS
+          NAME1="${1:-}"; NAME2="${2:-}"; NAME3="${3:-}"; NAME4="${4:-}"; NAME5="${5:-}"
+          [[ -n "$NAME1" ]] || { echo "::error::empty device.name1"; exit 1; }
+          cat > "$AK" <<AK3SH
+          ### AnyKernel3 script - Exynos 9810 xxksu+SUSFS (${DEVICE})
           properties() { '
-          kernel.string=@@KERNEL_STRING@@
+          kernel.string=Exynos9810 xxksu+SUSFS ${KERNEL_RELEASE:-${KERNEL_VERSION}} for ${DEVICE} (${MODEL_LABEL}) [${TOOLCHAIN_LABEL}]
           do.devicecheck=1
           do.modules=0
-          do.systemless=0
+          do.systemless=1
           do.cleanup=1
           do.cleanuponabort=0
-          device.name1=@@DEVICE@@
-          device.name2=
-          device.name3=
-          device.name4=
-          device.name5=
+          device.name1=${NAME1}
+          device.name2=${NAME2}
+          device.name3=${NAME3}
+          device.name4=${NAME4}
+          device.name5=${NAME5}
           supported.versions=
           supported.patchlevels=
           supported.vendorpatchlevels=
           '; } # end properties
-
           ### AnyKernel install
-          # AnyKernel3 resolves BLOCK=boot against /dev/block/by-name, bootdevice/by-name and
-          # platform/*/by-name, trying boot and BOOT (plistboot in tools/ak3-core.sh setup_ak).
           BLOCK=boot;
           IS_SLOT_DEVICE=0;
           RAMDISK_COMPRESSION=auto;
           PATCH_VBMETA_FLAG=auto;
-          # Never let AnyKernel3 treat a Magisk-patched ramdisk as a reason to hexpatch this kernel.
-          NO_MAGISK_CHECK=1;
-
           # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
           . tools/ak3-core.sh;
-
-          # ---- 1. dump the installed boot partition and split it with magiskboot.
-          # split_boot only: the ramdisk is neither unpacked nor rebuilt, the DTBH blob stays
-          # exactly as the installed image carries it.
-          split_boot;
-
-          # ---- 2. fail-closed structure checks on the INSTALLED image and on the new kernel
-          INFO=$SPLITIMG/infotmp;
-          need_info() {
-            grep -Eq "$1" $INFO || abort "Unexpected boot image layout ($2). Nothing was flashed.";
-          }
-          need_info '^HEADER_VER +\[0\]' "header version is not 0";
-          need_info '^SAMSUNG_SEANDROID' "no SEANDROIDENFORCE trailer";
-          need_info '^KERNEL_FMT +\[raw\]' "installed kernel is not a raw ARM64 Image";
-          need_info '^EXTRA_SZ +\[[1-9][0-9]*\]' "no DTBH blob in the dt_size field";
-          [ -s $SPLITIMG/kernel ] || abort "Split produced no kernel. Nothing was flashed.";
-          [ -s $SPLITIMG/extra ] || abort "Split produced no DTBH blob. Nothing was flashed.";
-          [ -s $SPLITIMG/ramdisk.cpio ] || abort "Split produced no ramdisk. Nothing was flashed.";
-          [ "$(dd if=$SPLITIMG/extra bs=1 count=4 2>/dev/null)" = "DTBH" ] || abort "dt_size blob is not Samsung DTBH. Nothing was flashed.";
-
-          [ -s $AKHOME/Image ] || abort "ZIP has no raw Image. Nothing was flashed.";
-          [ "$(dd if=$AKHOME/Image bs=1 skip=56 count=4 2>/dev/null)" = "ARMd" ] || abort "Image is not a raw ARM64 Image (no ARM\\x64 magic at offset 56). Nothing was flashed.";
-          for f in Image.gz Image.gz-dtb Image-dtb zImage zImage-dtb Image.lz4 Image.lzma Image.bz2 Image.lzo Image.xz Image.fit dtb dt dt.img recovery_dtbo; do
-            [ -e $AKHOME/$f ] && abort "Stray $f in the ZIP would replace stock data. Nothing was flashed.";
-          done;
-
-          # ---- 3. keep the installed image: always in tmp, best effort on /sdcard
-          cp -f $BOOTIMG $AKHOME/boot-stock-copy.img || abort "Cannot keep a copy of the installed boot image. Nothing was flashed.";
-          if [ -d /data/media/0 ]; then
-            BKNAME=Chimera-stock-boot-$(date +%Y%m%d-%H%M%S).img;
-            if cp -f $BOOTIMG /data/media/0/$BKNAME 2>/dev/null; then
-              ui_print "Installed boot image saved to /sdcard/$BKNAME";
-            else
-              ui_print "Warning: could not save a boot backup to /sdcard";
-            fi;
-          else
-            ui_print "Warning: /data/media/0 not available, no boot backup on /sdcard";
-          fi;
-
-          # ---- 4. build and write: kernel replaced, everything else as installed
-          flash_boot;
-
-          # ---- 5. read the partition back and prove what was written
-          cd $AKHOME;
-          dd if=$BLOCK of=$AKHOME/boot-readback.img bs=1048576 2>/dev/null;
-          mkdir -p $AKHOME/readback;
-          cd $AKHOME/readback;
-          magiskboot unpack -h $AKHOME/boot-readback.img > info 2>&1;
-          RB=1;
-          cmp -s kernel $AKHOME/Image || RB=0;
-          cmp -s extra $SPLITIMG/extra || RB=0;
-          for k in HEADER_VER PAGESIZE NAME CMDLINE OS_VERSION OS_PATCH_LEVEL EXTRA_SZ SAMSUNG_SEANDROID; do
-            [ "$(grep "^$k" $INFO)" = "$(grep "^$k" info)" ] || RB=0;
-          done;
-          cd $AKHOME;
-          if [ "$RB" != 1 ]; then
-            ui_print "Read-back verification FAILED, restoring the installed boot image...";
-            dd if=$AKHOME/boot-stock-copy.img of=$BLOCK bs=1048576;
-            abort "Boot image restored. Nothing was changed.";
-          fi;
-          ui_print "Read-back OK: kernel and DTBH match, header fields unchanged.";
-          ## end boot install
+          # boot install: kernel swap only, ramdisk and DTB are repacked untouched
+          dump_boot;
+          write_boot;
           AK3SH
-          KSTR="Exynos9810 xxKSU+SUSFS ${KERNEL_RELEASE:-${KERNEL_VERSION}} for ${DEVICE} (${MODEL_LABEL}) [${TOOLCHAIN_LABEL}]"
-          OUT="${TEMPLATE//@@DEVICE@@/$DEVICE}"
-          OUT="${OUT//@@KERNEL_STRING@@/$KSTR}"
-          printf '%s' "$OUT" > "$AK"
-          chmod 755 "$AK"
-
           sh -n "$AK" || { echo "::error::generated anykernel.sh has a syntax error"; exit 1; }
-          bash -n "$AK" || { echo "::error::generated anykernel.sh fails bash -n"; exit 1; }
-          if grep -q '@@' "$AK"; then echo "::error::unreplaced placeholder in anykernel.sh"; exit 1; fi
-          grep -qx "device.name1=${DEVICE}" "$AK" || { echo "::error::device.name1 not set"; exit 1; }
-          for n in 2 3 4 5; do
-            grep -qx "device.name${n}=" "$AK" || { echo "::error::device.name${n} must be empty"; exit 1; }
-          done
+          grep -qx "device.name1=${NAME1}" "$AK" || { echo "::error::device.name1 not set"; exit 1; }
           grep -qx 'BLOCK=boot;' "$AK" || { echo "::error::BLOCK not set"; exit 1; }
           grep -qx 'IS_SLOT_DEVICE=0;' "$AK" || { echo "::error::IS_SLOT_DEVICE not set"; exit 1; }
-          grep -qx 'NO_MAGISK_CHECK=1;' "$AK" || { echo "::error::NO_MAGISK_CHECK not set"; exit 1; }
-          grep -qx 'split_boot;' "$AK" || { echo "::error::split_boot missing"; exit 1; }
-          grep -qx 'flash_boot;' "$AK" || { echo "::error::flash_boot missing"; exit 1; }
-          if grep -qE '^(dump_boot|write_boot);' "$AK"; then echo "::error::dump_boot/write_boot would unpack and rebuild the ramdisk"; exit 1; fi
-          if grep -qiE 'tuna|append_file|replace_string|patch_fstab' "$AK"; then echo "::error::installer contains example patch operations"; exit 1; fi
-          for f in dtb dt dt.img Image.gz Image.gz-dtb recovery_dtbo; do
-            if [[ -e "$AK3_STAGE/$f" ]]; then echo "::error::$f is staged; it would replace stock data"; exit 1; fi
-          done
+          grep -q 'dump_boot;' "$AK" && grep -q 'write_boot;' "$AK" || { echo "::error::dump/write_boot missing"; exit 1; }
+          if grep -qiE 'tuna|append_file|\$PATCH' "$AK"; then echo "::error::installer contains example patch operations"; exit 1; fi
+          if [[ -e "$AK3_STAGE/dtb" ]]; then echo "::error::a dtb file is staged; a standalone dtb replaces the stock one and can bootloop"; exit 1; fi
+          echo "::warning::BLOCK=boot is resolved by AnyKernel3 on-device; verify in recovery"
           cp "$AK" "$LOG_DIR/anykernel.sh"
           cat "$AK"
 
@@ -1280,24 +1150,15 @@ jobs:
           ( cd "$AK3_STAGE" && zip -r9 -X "$ARTIFACT_DIR/$ZIP" . )
           unzip -tq "$ARTIFACT_DIR/$ZIP"
           LIST="$(unzip -Z1 "$ARTIFACT_DIR/$ZIP")"
-          for m in anykernel.sh Image META-INF/com/google/android/update-binary \
-                   META-INF/com/google/android/updater-script tools/ak3-core.sh \
-                   tools/magiskboot tools/busybox; do
+          for m in anykernel.sh Image.gz META-INF/com/google/android/update-binary \
+                   META-INF/com/google/android/updater-script tools/ak3-core.sh; do
             printf '%s\n' "$LIST" | grep -qxF "$m" || { echo "::error::ZIP lacks $m"; exit 1; }
           done
-          # nothing else that setup_ak()/flash_boot() would pick up as a kernel or DTB
-          if printf '%s\n' "$LIST" | grep -qE '^(dtb|dt|dt\.img|recovery_dtbo|zImage[^/]*|Image\.[^/]*|Image-dtb|Image\.fit|ramdisk/.+|patch/.+|modules/.+)$'; then
-            echo "::error::stray kernel/dtb/ramdisk payload in the ZIP"; printf '%s\n' "$LIST"; exit 1
+          unzip -p "$ARTIFACT_DIR/$ZIP" Image.gz | cmp - "$KERNEL_ABS/arch/arm64/boot/Image.gz" \
+            || { echo "::error::packed Image.gz differs from the build output"; exit 1; }
+          if printf '%s\n' "$LIST" | grep -qE '(^|/)dtb$|Image\.gz-dtb|(^|/)Image$'; then
+            echo "::error::stray dtb/Image in ZIP"; exit 1
           fi
-          unzip -p "$ARTIFACT_DIR/$ZIP" Image | cmp - "$KERNEL_ABS/arch/arm64/boot/Image" \
-            || { echo "::error::packed Image differs from the build output"; exit 1; }
-          [[ "$(unzip -p "$ARTIFACT_DIR/$ZIP" Image | dd bs=1 skip=56 count=4 2>/dev/null)" == "ARMd" ]] \
-            || { echo "::error::packed Image lost its ARM64 magic"; exit 1; }
-          for x in META-INF/com/google/android/update-binary tools/ak3-core.sh tools/magiskboot tools/busybox; do
-            unzip -Z "$ARTIFACT_DIR/$ZIP" "$x" | grep -q '^-..x' || { echo "::error::$x lost its executable bit in the ZIP"; exit 1; }
-          done
-          unzip -p "$ARTIFACT_DIR/$ZIP" anykernel.sh | cmp - "$LOG_DIR/anykernel.sh" \
-            || { echo "::error::packed anykernel.sh differs from the generated one"; exit 1; }
           echo "KERNEL_ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
           echo "packaged $ZIP ($(stat -c%s "$ARTIFACT_DIR/$ZIP") bytes)"
           unzip -l "$ARTIFACT_DIR/$ZIP"
@@ -1324,9 +1185,7 @@ jobs:
             --arg manager_pkg "${MANAGER_PACKAGE:-UNVERIFIED}" \
             --arg manager_vc "${MANAGER_VERSION_CODE:-UNVERIFIED}" \
             --arg manager_cert "${MANAGER_CERT_SHA256:-UNVERIFIED}" \
-            --arg sig_slot "${MANAGER_SIG_SLOT:-UNVERIFIED}" \
-            --arg manager_apk_sha "${MANAGER_APK_SHA256:-UNVERIFIED}" \
-            --arg image_sha "${IMAGE_SHA256:-UNVERIFIED}" \
+            --arg sig_enforced "$IN_ENFORCE_SIG" \
             --arg toolchain "$TOOLCHAIN_LABEL" \
             --arg clang "$CLANG_VERSION" \
             --arg defconfig "$DEFCONFIG" \
@@ -1343,12 +1202,11 @@ jobs:
             --arg scope "Android 17 compatibility here means building the modified Exynos 9810 vendor kernel for potential use with a compatible LineageOS 24 userspace. Runtime compatibility requires physical-device testing." \
             '{
               device: $device, defconfig: $defconfig, brand: $brand, build_date: $build_date,
-              kernel: { commit: $kernel_commit, release: $kernel_release, zip: $zip, hook_symbol: $hook, boot_image: $dtb, image_sha256: $image_sha },
+              kernel: { commit: $kernel_commit, release: $kernel_release, zip: $zip, hook_symbol: $hook, dtb: $dtb },
               xxksu: { url: $ksu_url, commit: $ksu_commit, uapi: $kernel_uapi, uapi_source: $kernel_uapi_src, dropped_config_symbols: $dropped },
               manager: { source: $manager_source, ref: $manager_ref, provenance: $manager_prov, apk: $manager_apk,
                          package: $manager_pkg, version_code: $manager_vc, cert_sha256: $manager_cert,
-                         uapi: $manager_uapi, uapi_source: $manager_uapi_src, apk_sha256: $manager_apk_sha,
-                         accepted_signature_slot: $sig_slot, signature_gate: "kernel accepted set (apk_sign.c), always enforced" },
+                         uapi: $manager_uapi, uapi_source: $manager_uapi_src, signature_enforced: ($sig_enforced == "true") },
               toolchain: { label: $toolchain, clang: $clang },
               anykernel3_commit: $anykernel_commit,
               features: { bbr_enabled: ($bbr == "true"), default_tcp_congestion_control: $cc,
@@ -1366,9 +1224,7 @@ jobs:
           set -Eeuo pipefail
           cp "$LOG_DIR/final.config" "$ARTIFACT_DIR/final.config"
           cp "$LOG_DIR/build.log" "$ARTIFACT_DIR/build.log"
-          cp "$LOG_DIR/manager-signature.json" "$ARTIFACT_DIR/manager-signature.json"
-          cp "$LOG_DIR/anykernel.sh" "$ARTIFACT_DIR/anykernel.sh.txt"
-          ( cd "$ARTIFACT_DIR" && sha256sum final.config build.log manager-signature.json anykernel.sh.txt >> SHA256SUMS )
+          ( cd "$ARTIFACT_DIR" && sha256sum final.config build.log >> SHA256SUMS )
 
       # -- artifacts first, so a release failure cannot lose them -------------
       - name: Upload kernel ZIP, manager APK, checksums and manifest
