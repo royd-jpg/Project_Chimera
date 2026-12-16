@@ -37,8 +37,7 @@
 #      dt/dt.img/recovery_dtbo in the stage or archive is a hard error at stage,
 #      installer and ZIP-verify time.
 #  14. Flash target is /dev/block/by-name/BOOT (uppercase, like RECOVERY), set as
-#      BLOCK=BOOT plus an explicit [ -b /dev/block/by-name/BOOT ] guard before
-#      anything is written.
+#      BLOCK=BOOT plus an explicit [ -b /dev/block/by-name/BOOT ] guard.
 #  15. do.devicecheck=0 with codename aliases; the structure guards (DTBH,
 #      SEANDROIDENFORCE, raw kernel) are the real protection, not the prop name.
 #  16. Installer is split_boot + flash_boot kernel-only: installed DTBH, ramdisk,
@@ -46,15 +45,24 @@
 #      normalizes magiskboot header fields, byte-compares kernel+DTBH, and
 #      restores the stock image if proof fails.
 #  17. Phase 14 split into 14a (stage), 14b (installer + sh -n/bash -n + guards),
-#      14c (zip + archive raw-only reverify). Phase 15a now verifies the Phase 14c
-#      artifact ($ZIP) instead of re-zipping a second name, so the prior
-#      "cannot find Image.gz ZIP" mismatch is gone.
+#      14c (zip + raw-only reverify). Phase 15a verifies the Phase 14c artifact
+#      ($ZIP) instead of re-zipping a second name.
 #  18. fq_codel is built in (CONFIG_NET_SCH_FQ_CODEL=y, never =m) alongside BBR;
 #      AnyKernel ships no modules (do.modules=0), so a module qdisc would never
 #      reach the device. Phase 10b fails closed if it is not =y.
-#  19. Phase 10b expanded: KSU core symbols, single-hook-method exclusivity,
-#      BBR + fq_codel + default cong/qdisc, and sched-debug on/off are all
-#      verified against the merged .config.
+#
+# MK10 REFACTOR - BBR default (4.9 choice semantics)
+#  19. Default congestion control is a Kconfig 'choice', not a free string.
+#      Phase 8 selects CONFIG_DEFAULT_BBR=y and clears DEFAULT_CUBIC, so
+#      olddefconfig derives CONFIG_DEFAULT_TCP_CONG="bbr" itself. Writing the
+#      string directly was silently reverted to "cubic" by olddefconfig.
+#  20. Phase 8 also sets CONFIG_TCP_CONG_ADVANCED=y (gates the whole BBR menu)
+#      and CONFIG_NET_SCHED=y (parent of fq/fq_codel) so olddefconfig keeps them.
+#  21. Phase 10a logs choice state before and after olddefconfig
+#      (bb-pre/post-olddefconfig.txt) and dumps net/ipv4/Kconfig + DEFAULT_/TCP_CONG
+#      on drop, to localize a merge-time vs olddefconfig-time reset.
+#  22. Phase 10b verifies DEFAULT_BBR=y, TCP_CONG_ADVANCED=y, NET_SCHED=y, and the
+#      derived DEFAULT_TCP_CONG="bbr", plus BBR/fq_codel mutual consistency.
 #
 # UNVERIFIED - REQUIRES CONFIRMATION
 #   * that KSU_EXPECTED_HASH is the SHA-256 of the manager signing certificate
@@ -701,22 +709,24 @@ jobs:
             {
               echo "CONFIG_TCP_CONG_ADVANCED=y"
               echo "CONFIG_TCP_CONG_BBR=y"
-              echo 'CONFIG_DEFAULT_TCP_CONG="bbr"'
+              echo "CONFIG_DEFAULT_BBR=y"
+              echo "# CONFIG_DEFAULT_CUBIC is not set"
               echo "CONFIG_NET_SCHED=y"
               echo "CONFIG_NET_SCH_FQ=y"
               echo "CONFIG_NET_SCH_FQ_CODEL=y"
             } >> "$FRAGMENT"
-            echo "BBR + fq_codel requested (ADVANCED + BBR + fq_codel, all built in)"
+            echo "BBR + fq_codel requested (DEFAULT_BBR selected; string derived to bbr, all built in)"
           else
             {
               echo "# CONFIG_TCP_CONG_BBR is not set"
+              echo "# CONFIG_DEFAULT_BBR is not set"
               echo "# CONFIG_NET_SCH_FQ is not set"
               echo "# CONFIG_NET_SCH_FQ_CODEL is not set"
             } >> "$FRAGMENT"
             echo "BBR disabled"
           fi
           echo "--- fragment after BBR/fq_codel ---"; cat "$FRAGMENT"
-          
+
       - name: Phase 9 - scheduler debug settings
         run: |
           set -Eeuo pipefail
@@ -743,11 +753,38 @@ jobs:
         run: |
           set -Eeuo pipefail
           [[ -x scripts/kconfig/merge_config.sh ]] || { echo "::error::merge_config.sh missing"; exit 1; }
+
+          # Prove the fragment carries the BBR/default selection before merging.
+          if [[ "$IN_ENABLE_BBR" == "true" ]]; then
+            grep -qx 'CONFIG_TCP_CONG_BBR=y' "$FRAGMENT" \
+              || { echo "::error::fragment missing CONFIG_TCP_CONG_BBR=y (Phase 8 order wrong, or fragment wiped?)"; exit 1; }
+            grep -qx 'CONFIG_DEFAULT_BBR=y' "$FRAGMENT" \
+              || { echo "::error::fragment missing CONFIG_DEFAULT_BBR=y"; exit 1; }
+          fi
+
           ./scripts/kconfig/merge_config.sh -m -O . .config "$FRAGMENT" 2>&1 | tee "$LOG_DIR/merge-config.log"
+
+          # Choice state BEFORE olddefconfig resolves it.
+          grep -E '^CONFIG_(DEFAULT_BBR|DEFAULT_CUBIC|DEFAULT_TCP_CONG|TCP_CONG_BBR|TCP_CONG_ADVANCED)' .config \
+            | tee "$LOG_DIR/bb-pre-olddefconfig.txt" || true
+
           # shellcheck disable=SC2086
           make ARCH=arm64 $MK_TOOLS $MK_CROSS olddefconfig 2>&1 | tee -a "$LOG_DIR/merge-config.log"
           cp .config "$LOG_DIR/final.config"
-          grep -E '^(# )?CONFIG_(KSU|KALLSYMS|TCP_CONG|DEFAULT_TCP_CONG|NET_SCHED|NET_SCH_FQ|NET_SCH_FQ_CODEL|SCHED_DEBUG|SCHEDSTATS|DEBUG_FS|LOCALVERSION)' \
+
+          # Choice state AFTER olddefconfig.
+          grep -E '^CONFIG_(DEFAULT_BBR|DEFAULT_CUBIC|DEFAULT_TCP_CONG|TCP_CONG_BBR|TCP_CONG_ADVANCED)' .config \
+            | tee "$LOG_DIR/bb-post-olddefconfig.txt" || true
+
+          # If BBR was requested but DEFAULT_BBR vanished, dump Kconfig + config for triage.
+          if [[ "$IN_ENABLE_BBR" == "true" ]] && ! grep -qx 'CONFIG_DEFAULT_BBR=y' .config; then
+            echo "::error::olddefconfig dropped DEFAULT_BBR; Kconfig state follows"
+            { grep -nE 'config DEFAULT_BBR|bool "BBR"' net/ipv4/Kconfig
+              echo '---'
+              grep -E '^CONFIG_(DEFAULT_|TCP_CONG)' .config; } | tee "$LOG_DIR/bb-kconfig-diag.txt" || true
+          fi
+
+          grep -E '^(# )?CONFIG_(KSU|KALLSYMS|TCP_CONG|DEFAULT_BBR|DEFAULT_CUBIC|DEFAULT_TCP_CONG|NET_SCHED|NET_SCH_FQ|NET_SCH_FQ_CODEL|SCHED_DEBUG|SCHEDSTATS|DEBUG_FS|LOCALVERSION)' \
             .config | tee "$LOG_DIR/config-relevant.txt" || true
 
       - name: Phase 10b - fail closed on the merged .config
@@ -781,11 +818,12 @@ jobs:
           if [[ "$IN_ENABLE_BBR" == "true" ]]; then
             want_on CONFIG_TCP_CONG_ADVANCED
             want_on CONFIG_TCP_CONG_BBR
+            want_on CONFIG_DEFAULT_BBR
             want_on CONFIG_NET_SCHED
             want_on CONFIG_NET_SCH_FQ
             want_on CONFIG_NET_SCH_FQ_CODEL
             grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG" \
-              || { echo "::error::CONFIG_DEFAULT_TCP_CONG is not \"bbr\" although enable_bbr=true"; FAIL=1; }
+              || { echo "::error::CONFIG_DEFAULT_TCP_CONG is not \"bbr\" although enable_bbr=true (DEFAULT_BBR not selected?)"; FAIL=1; }
             grep -qx 'CONFIG_NET_SCH_FQ_CODEL=y' "$CFG" \
               || { echo "::error::CONFIG_NET_SCH_FQ_CODEL must be =y (fq_codel is not shipped as a module; do.modules=0)"; FAIL=1; }
           else
