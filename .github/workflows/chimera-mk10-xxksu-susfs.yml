@@ -668,26 +668,27 @@ jobs:
           echo "--- fragment ---"; cat "$FRAGMENT"
 
       # -- PHASE 8 / 9 - feature toggles -------------------------------------
-      - name: Phase 8 - BBR settings
+      - name: Phase 8 - BBR + fq_codel fragment
         run: |
           set -Eeuo pipefail
           if [[ "$IN_ENABLE_BBR" == "true" ]]; then
             {
-              echo "CONFIG_TCP_CONG_ADVANCED=y"
               echo "CONFIG_TCP_CONG_BBR=y"
-              echo "CONFIG_DEFAULT_BBR=y"
               echo 'CONFIG_DEFAULT_TCP_CONG="bbr"'
               echo "CONFIG_NET_SCH_FQ=y"
+              echo "CONFIG_NET_SCH_FQ_CODEL=y"
             } >> "$FRAGMENT"
-            echo "BBR requested"
+            echo "BBR + fq_codel requested (both built in, no modules)"
           else
             {
               echo "# CONFIG_TCP_CONG_BBR is not set"
-              echo "# CONFIG_DEFAULT_BBR is not set"
+              echo "# CONFIG_NET_SCH_FQ is not set"
+              echo "# CONFIG_NET_SCH_FQ_CODEL is not set"
             } >> "$FRAGMENT"
             echo "BBR disabled"
           fi
-
+          echo "--- fragment after BBR/fq_codel ---"; cat "$FRAGMENT"
+          
       - name: Phase 9 - scheduler debug settings
         run: |
           set -Eeuo pipefail
@@ -718,7 +719,7 @@ jobs:
           # shellcheck disable=SC2086
           make ARCH=arm64 $MK_TOOLS $MK_CROSS olddefconfig 2>&1 | tee -a "$LOG_DIR/merge-config.log"
           cp .config "$LOG_DIR/final.config"
-          grep -E '^(# )?CONFIG_(KSU|KALLSYMS|TCP_CONG|DEFAULT_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|SCHED_DEBUG|SCHEDSTATS|DEBUG_FS|LOCALVERSION)' \
+          grep -E '^(# )?CONFIG_(KSU|KALLSYMS|TCP_CONG|DEFAULT_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|NET_SCH_FQ_CODEL|SCHED_DEBUG|SCHEDSTATS|DEBUG_FS|LOCALVERSION)' \
             .config | tee "$LOG_DIR/config-relevant.txt" || true
 
       - name: Phase 10b - fail closed on the merged .config
@@ -733,39 +734,38 @@ jobs:
             else echo "::error::$1 must not be enabled"; FAIL=1; fi
           }
 
+          # --- KernelSU core ---
           want_on CONFIG_KSU
           want_on CONFIG_KSU_SUSFS
           want_on CONFIG_KSU_LSM_SECURITY_HOOKS
           want_on CONFIG_FGETPRIORITY
+          want_on CONFIG_KALLSYMS
+
+          # --- Exactly one hook method ---
           want_on "$HOOK_SYMBOL"
           want_off "$HOOK_OFF_SYMBOL"
-          want_on CONFIG_KALLSYMS
           if grep -qx 'CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' "$CFG" \
              && grep -qx 'CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y' "$CFG"; then
-            echo "::error::both hook methods are enabled"; FAIL=1
+            echo "::error::CONFIG_KSU_HACK_ARM64_BRANCH_LINK and CONFIG_KSU_TAMPER_SYSCALL_TABLE are mutually exclusive; select exactly one hook method"; FAIL=1
           fi
 
-          if [[ "$FAIL" -ne 0 ]]; then
-            echo "--- diagnostics: Kconfig block and dependency state ---"
-            grep -A14 "^config ${HOOK_SYMBOL#CONFIG_}\$" "$KSU_DIR/kernel/Kconfig" || true
-            grep -E '^(# )?CONFIG_(KALLSYMS|SECCOMP|SECURITY_SELINUX|THREAD_INFO_IN_TASK)' "$CFG" || true
-          fi
-
+          # --- TCP BBR + fq_codel (built in, never modules) ---
           if [[ "$IN_ENABLE_BBR" == "true" ]]; then
-            want_on CONFIG_TCP_CONG_ADVANCED
             want_on CONFIG_TCP_CONG_BBR
-            want_on CONFIG_DEFAULT_BBR
             want_on CONFIG_NET_SCH_FQ
+            want_on CONFIG_NET_SCH_FQ_CODEL
             grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG" \
-              || { echo "::error::CONFIG_DEFAULT_TCP_CONG is not \"bbr\""; FAIL=1; }
+              || { echo "::error::CONFIG_DEFAULT_TCP_CONG is not \"bbr\" although enable_bbr=true"; FAIL=1; }
+            grep -qx 'CONFIG_NET_SCH_FQ_CODEL=y' "$CFG" \
+              || { echo "::error::CONFIG_NET_SCH_FQ_CODEL must be =y (fq_codel is not shipped as a module; do.modules=0)"; FAIL=1; }
           else
             want_off CONFIG_TCP_CONG_BBR
-            want_off CONFIG_DEFAULT_BBR
             if grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG"; then
               echo "::error::DEFAULT_TCP_CONG is bbr although enable_bbr=false"; FAIL=1
             fi
           fi
 
+          # --- Scheduler debug ---
           if [[ "$IN_ENABLE_SCHED_DEBUG" == "true" ]]; then
             want_on CONFIG_DEBUG_KERNEL
             want_on CONFIG_PROC_FS
@@ -778,7 +778,7 @@ jobs:
             want_off CONFIG_SCHEDSTATS
           fi
 
-          [[ "$FAIL" -eq 0 ]] || exit 1
+          [[ "$FAIL" -eq 0 ]] || { echo "::error::final .config failed verification"; exit 1; }
           echo "PASS: final .config satisfies every requirement"
 
       # -- PHASE 11 - build --------------------------------------------------
@@ -1255,32 +1255,34 @@ jobs:
           echo "PASS: packaged $ZIPNAME"
           
       # -- PHASE 15 - package ------------------------------------------------
-      - name: Phase 15a - build and verify the flashable ZIP
+      - name: Phase 15a - verify the flashable ZIP (raw kernel only)
         run: |
           set -Eeuo pipefail
-          ZIP="${BUILD_TAG}-AnyKernel3.zip"
-          rm -f "$ARTIFACT_DIR/$ZIP"
-          ( cd "$AK3_STAGE" && zip -r9 -X "$ARTIFACT_DIR/$ZIP" . )
-          unzip -tq "$ARTIFACT_DIR/$ZIP"
-          LIST="$(unzip -Z1 "$ARTIFACT_DIR/$ZIP")"
-          for m in anykernel.sh Image.gz META-INF/com/google/android/update-binary \
+          ZIPFILE="$ARTIFACT_DIR/$ZIP"
+          [[ -s "$ZIPFILE" ]] || { echo "::error::ZIP not found: $ZIPFILE (Phase 14c did not produce it)"; exit 1; }
+          unzip -tq "$ZIPFILE"
+          LIST="$(unzip -Z1 "$ZIPFILE")"
+          for m in anykernel.sh Image META-INF/com/google/android/update-binary \
                    META-INF/com/google/android/updater-script tools/ak3-core.sh; do
             printf '%s\n' "$LIST" | grep -qxF "$m" || { echo "::error::ZIP lacks $m"; exit 1; }
           done
-          unzip -p "$ARTIFACT_DIR/$ZIP" Image.gz | cmp - "$KERNEL_ABS/arch/arm64/boot/Image.gz" \
-            || { echo "::error::packed Image.gz differs from the build output"; exit 1; }
-          if printf '%s\n' "$LIST" | grep -qE '(^|/)dtb$|Image\.gz-dtb|(^|/)Image$'; then
-            echo "::error::stray dtb/Image in ZIP"; exit 1
+          # Raw ARM64 Image only: byte-compare against the build output.
+          unzip -p "$ZIPFILE" Image | cmp - "$KERNEL_ABS/arch/arm64/boot/Image" \
+            || { echo "::error::packed Image differs from the build output"; exit 1; }
+          if printf '%s\n' "$LIST" | grep -qE '(^|/)dtb$|Image\.gz|(^|/)zImage'; then
+            echo "::error::stray dtb/gz/zImage in ZIP (Samsung accepts raw Image only)"; exit 1
           fi
           echo "KERNEL_ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
-          echo "packaged $ZIP ($(stat -c%s "$ARTIFACT_DIR/$ZIP") bytes)"
-          unzip -l "$ARTIFACT_DIR/$ZIP"
+          echo "verified $ZIP ($(stat -c%s "$ZIPFILE") bytes)"
+          unzip -l "$ZIPFILE"
 
       - name: Phase 15b - manifest and checksums
         run: |
           set -Eeuo pipefail
           DEFAULT_CC="unchanged"
           [[ "$IN_ENABLE_BBR" == "true" ]] && DEFAULT_CC="bbr"
+          DEFAULT_QDISC="pfifo_fast"
+          [[ "$IN_ENABLE_BBR" == "true" ]] && DEFAULT_QDISC="fq_codel"
           jq -n \
             --arg kernel_commit "$KERNEL_COMMIT" \
             --arg kernel_release "${KERNEL_RELEASE:-}" \
@@ -1310,6 +1312,7 @@ jobs:
             --arg dropped "${DROPPED_SYMBOLS:-}" \
             --arg bbr "$IN_ENABLE_BBR" \
             --arg cc "$DEFAULT_CC" \
+            --arg qdisc "$DEFAULT_QDISC" \
             --arg sd "$IN_ENABLE_SCHED_DEBUG" \
             --arg zip "$KERNEL_ZIP_NAME" \
             --arg scope "Android 17 compatibility here means building the modified Exynos 9810 vendor kernel for potential use with a compatible LineageOS 24 userspace. Runtime compatibility requires physical-device testing." \
@@ -1323,6 +1326,7 @@ jobs:
               toolchain: { label: $toolchain, clang: $clang },
               anykernel3_commit: $anykernel_commit,
               features: { bbr_enabled: ($bbr == "true"), default_tcp_congestion_control: $cc,
+                          default_qdisc: $qdisc, fq_codel_builtin: ($bbr == "true"),
                           sched_debug_enabled: ($sd == "true"), schedstats_enabled: ($sd == "true") },
               scope: $scope
             }' > "$ARTIFACT_DIR/manifest.json"
