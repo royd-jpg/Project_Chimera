@@ -699,12 +699,14 @@ jobs:
           set -Eeuo pipefail
           if [[ "$IN_ENABLE_BBR" == "true" ]]; then
             {
+              echo "CONFIG_TCP_CONG_ADVANCED=y"
               echo "CONFIG_TCP_CONG_BBR=y"
               echo 'CONFIG_DEFAULT_TCP_CONG="bbr"'
+              echo "CONFIG_NET_SCHED=y"
               echo "CONFIG_NET_SCH_FQ=y"
               echo "CONFIG_NET_SCH_FQ_CODEL=y"
             } >> "$FRAGMENT"
-            echo "BBR + fq_codel requested (both built in, no modules)"
+            echo "BBR + fq_codel requested (ADVANCED + BBR + fq_codel, all built in)"
           else
             {
               echo "# CONFIG_TCP_CONG_BBR is not set"
@@ -745,7 +747,7 @@ jobs:
           # shellcheck disable=SC2086
           make ARCH=arm64 $MK_TOOLS $MK_CROSS olddefconfig 2>&1 | tee -a "$LOG_DIR/merge-config.log"
           cp .config "$LOG_DIR/final.config"
-          grep -E '^(# )?CONFIG_(KSU|KALLSYMS|TCP_CONG|DEFAULT_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|NET_SCH_FQ_CODEL|SCHED_DEBUG|SCHEDSTATS|DEBUG_FS|LOCALVERSION)' \
+          grep -E '^(# )?CONFIG_(KSU|KALLSYMS|TCP_CONG|DEFAULT_TCP_CONG|NET_SCHED|NET_SCH_FQ|NET_SCH_FQ_CODEL|SCHED_DEBUG|SCHEDSTATS|DEBUG_FS|LOCALVERSION)' \
             .config | tee "$LOG_DIR/config-relevant.txt" || true
 
       - name: Phase 10b - fail closed on the merged .config
@@ -777,7 +779,9 @@ jobs:
 
           # --- TCP BBR + fq_codel (built in, never modules) ---
           if [[ "$IN_ENABLE_BBR" == "true" ]]; then
+            want_on CONFIG_TCP_CONG_ADVANCED
             want_on CONFIG_TCP_CONG_BBR
+            want_on CONFIG_NET_SCHED
             want_on CONFIG_NET_SCH_FQ
             want_on CONFIG_NET_SCH_FQ_CODEL
             grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr"' "$CFG" \
@@ -799,7 +803,6 @@ jobs:
             want_on CONFIG_SCHEDSTATS
             want_on CONFIG_DEBUG_FS
           else
-            # CONFIG_DEBUG_FS is general infrastructure and is intentionally not checked here.
             want_off CONFIG_SCHED_DEBUG
             want_off CONFIG_SCHEDSTATS
           fi
