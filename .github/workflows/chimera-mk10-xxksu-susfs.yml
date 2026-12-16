@@ -26,11 +26,37 @@
 #      (a single board DTB replaced the stock multi-board DTB and bootlooped).
 #  10. rustup is downloaded to a file before running; cross uses --locked
 #      --version.
-#  11. device.name2..5 cleared so the ZIP only matches the chosen device.
+#  11. device.name2..5 are codename aliases (<dev>xx, <dev>ds); the ZIP still
+#      matches only the chosen device but no longer hard-aborts on suffixed
+#      ro.product.device strings.
 #  12. Logs, final .config and diagnostics uploaded even on failure.
 #
+# MK10 REFACTOR - AnyKernel3 packaging/flashing (raw Image only)
+#  13. Samsung bootloaders accept a RAW ARM64 Image only. The ZIP carries exactly
+#      one Image (ARMd magic @ offset 56); any Image.gz/Image.gz-dtb/zImage/dtb/
+#      dt/dt.img/recovery_dtbo in the stage or archive is a hard error at stage,
+#      installer and ZIP-verify time.
+#  14. Flash target is /dev/block/by-name/BOOT (uppercase, like RECOVERY), set as
+#      BLOCK=BOOT plus an explicit [ -b /dev/block/by-name/BOOT ] guard before
+#      anything is written.
+#  15. do.devicecheck=0 with codename aliases; the structure guards (DTBH,
+#      SEANDROIDENFORCE, raw kernel) are the real protection, not the prop name.
+#  16. Installer is split_boot + flash_boot kernel-only: installed DTBH, ramdisk,
+#      header and SEANDROIDENFORCE are preserved. Read-back dumps BOOT again,
+#      normalizes magiskboot header fields, byte-compares kernel+DTBH, and
+#      restores the stock image if proof fails.
+#  17. Phase 14 split into 14a (stage), 14b (installer + sh -n/bash -n + guards),
+#      14c (zip + archive raw-only reverify). Phase 15a now verifies the Phase 14c
+#      artifact ($ZIP) instead of re-zipping a second name, so the prior
+#      "cannot find Image.gz ZIP" mismatch is gone.
+#  18. fq_codel is built in (CONFIG_NET_SCH_FQ_CODEL=y, never =m) alongside BBR;
+#      AnyKernel ships no modules (do.modules=0), so a module qdisc would never
+#      reach the device. Phase 10b fails closed if it is not =y.
+#  19. Phase 10b expanded: KSU core symbols, single-hook-method exclusivity,
+#      BBR + fq_codel + default cong/qdisc, and sched-debug on/off are all
+#      verified against the merged .config.
+#
 # UNVERIFIED - REQUIRES CONFIRMATION
-#   * boot block path /dev/block/by-name/boot for the three devices
 #   * that KSU_EXPECTED_HASH is the SHA-256 of the manager signing certificate
 #     (enforce_manager_signature=false bypasses the gate with a warning)
 #   * cross 0.2.5 is the version the xxKSU justfile expects
